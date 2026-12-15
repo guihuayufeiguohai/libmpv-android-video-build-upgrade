@@ -41,8 +41,11 @@ if [ ! -d libvorbis ]; then
 	tar -xf libvorbis.tar.gz && mv libvorbis-${v_libvorbis} libvorbis && rm libvorbis.tar.gz
 fi
 
-# libvpx
-[ ! -d libvpx ] && git clone --depth 1 --branch meson-$v_libvpx https://gitlab.freedesktop.org/gstreamer/meson-ports/libvpx.git
+# libvpx (meson port, same pinned tarball as libmpv-darwin-build-upgrade)
+if [ ! -d libvpx ]; then
+	fetch "https://gitlab.freedesktop.org/gstreamer/meson-ports/libvpx/-/archive/90d26fac0d895969a82cd873ad36e39737104c44/libvpx-v1.13.0.tar.gz" libvpx.tar.gz
+	mkdir libvpx && tar -xf libvpx.tar.gz -C libvpx --strip-components=1 && rm libvpx.tar.gz
+fi
 
 # libx264
 [ ! -d libx264 ] && git clone --depth 1 https://code.videolan.org/videolan/x264.git --branch master libx264
