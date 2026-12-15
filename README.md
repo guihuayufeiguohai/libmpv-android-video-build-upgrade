@@ -25,8 +25,11 @@ JNI entry point, same `libmediakitandroidhelper.so` helper packaging), so existi
 | harfbuzz / fribidi / freetype | 7.2.0 / 1.0.12 / 2.13.0 | **14.6.0 / 1.0.17 / 2.14.3** |
 | dav1d | 1.2.0 | **1.5.4** |
 | mbedtls / libxml2 | 3.4.0 / 2.10.3 | **3.6.7 / 2.15.4** |
-| uchardet | — | **0.0.8** |
 | NDK / API | r25c / 21 | **r27 (27.3.13750724) / 24** |
+
+`uchardet` is not built: mpv's `-Duchardet=enabled` hard-requires `iconv`, and Android's
+bionic only provides `iconv_open` from API 28. Keeping API 24 support (Vulkan) wins
+over subtitle charset auto-detection.
 
 ### mpv patches (same order as darwin, plus Android JNI)
 
@@ -69,10 +72,9 @@ it and `media_kit` does not call it.
   and `gpu-context=androidvk` (Vulkan, HDR swapchain / `hwdec=vulkan`).
 * `-Dandroid-media-ndk=enabled` — `hwdec=mediacodec` AImageReader zero-copy interop.
 * `-Dlibbluray=enabled` — Blu-ray ISO/BDMV playback.
-* `-Duchardet=enabled` — subtitle charset detection.
 * `-Daaudio=enabled -Dopensles=enabled -Daudiotrack=enabled`.
 * Configure-time assertions fail the build if `VULKAN`, `LIBPLACEBO`, `LIBBLURAY`,
-  `ANDROID_MEDIA_NDK`, `EGL_ANDROID`, `GL` or `UCHARDET` was silently dropped.
+  `ANDROID_MEDIA_NDK`, `EGL_ANDROID` or `GL` was silently dropped.
 
 ## Build (GitHub Actions)
 

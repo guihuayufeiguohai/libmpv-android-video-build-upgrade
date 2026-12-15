@@ -132,12 +132,6 @@ if [ ! -d markupsafe ]; then
 	tar -xf markupsafe.tar.gz && mv MarkupSafe-${v_markupsafe} markupsafe && rm markupsafe.tar.gz
 fi
 
-# uchardet
-if [ ! -d uchardet ]; then
-	fetch "https://www.freedesktop.org/software/uchardet/releases/uchardet-${v_uchardet}.tar.xz" uchardet.tar.xz
-	tar -xf uchardet.tar.xz && mv uchardet-${v_uchardet} uchardet && rm uchardet.tar.xz
-fi
-
 # mpv (git checkout: patch.sh applies the ordered patch series with git apply)
 if [ ! -d mpv ]; then
 	git clone --depth 1 --branch "$v_mpv" https://github.com/mpv-player/mpv.git mpv

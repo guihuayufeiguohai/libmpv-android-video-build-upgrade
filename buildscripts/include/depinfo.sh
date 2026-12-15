@@ -8,7 +8,7 @@
 #   mpv 0.42.0, FFmpeg 8.1.3, libplacebo 7.387.0 + glslang 16.6.0,
 #   Vulkan-Headers 1.4.363.0, libbluray 1.5.1 + libudfread 1.2.0,
 #   libass 0.17.5, harfbuzz 14.6.0, fribidi 1.0.17, freetype 2.14.3,
-#   dav1d 1.5.4, mbedtls 3.6.7, libxml2 2.15.4, uchardet 0.0.8.
+#   dav1d 1.5.4, mbedtls 3.6.7, libxml2 2.15.4.
 #
 # NDK r27 is the preinstalled default on GitHub's ubuntu-22.04 runner and
 # provides the API 24+ Vulkan/MediaCodec/AAudio headers + stub libraries.
@@ -38,7 +38,6 @@ v_fast_float=8.3.2
 v_glad=2.0.4
 v_jinja=3.1.2
 v_markupsafe=2.1.2
-v_uchardet=0.0.8
 
 
 ## Dependency tree
@@ -60,7 +59,6 @@ dep_markupsafe=()
 # libplacebo's 3rdparty submodules are replaced from these source trees by
 # scripts/libplacebo.sh (fast_float/glad/jinja/markupsafe/Vulkan-Headers).
 dep_libplacebo=(glslang vulkan_headers fast_float glad jinja markupsafe)
-dep_uchardet=()
 dep_freetype2=()
 dep_fribidi=()
 dep_harfbuzz=()
@@ -70,4 +68,4 @@ if [ -n "${ENCODERS_GPL+x}" ]; then
 else
 	dep_ffmpeg=(mbedtls dav1d libxml2 vulkan_headers)
 fi
-dep_mpv=(ffmpeg libass libplacebo libbluray uchardet)
+dep_mpv=(ffmpeg libass libplacebo libbluray)

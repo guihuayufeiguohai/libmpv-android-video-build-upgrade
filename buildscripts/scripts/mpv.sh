@@ -32,7 +32,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Dfuzzers=false \
 	-Dlua=disabled \
 	-Diconv=disabled \
-	-Duchardet=enabled \
+	-Duchardet=disabled \
 	-Dlibbluray=enabled \
 	-Dvulkan=enabled \
 	-Dgl=enabled \
@@ -127,8 +127,8 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 
 # Fail loudly when a required feature was silently dropped at configure time.
 echo "--- mpv feature summary ---"
-grep -E '^#define HAVE_(VULKAN|LIBPLACEBO|LIBBLURAY|ANDROID_MEDIA_NDK|EGL_ANDROID|GL|UCHARDET) ' $build/config.h || true
-for feature in VULKAN LIBPLACEBO LIBBLURAY ANDROID_MEDIA_NDK EGL_ANDROID GL UCHARDET; do
+grep -E '^#define HAVE_(VULKAN|LIBPLACEBO|LIBBLURAY|ANDROID_MEDIA_NDK|EGL_ANDROID|GL) ' $build/config.h || true
+for feature in VULKAN LIBPLACEBO LIBBLURAY ANDROID_MEDIA_NDK EGL_ANDROID GL; do
 	if ! grep -qE "^#define HAVE_$feature +1" $build/config.h; then
 		echo "error: mpv was configured without $feature" >&2
 		exit 1
