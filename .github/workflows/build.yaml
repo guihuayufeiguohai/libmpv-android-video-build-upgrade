@@ -91,5 +91,5 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" \
               --title "$GITHUB_REF_NAME" \
-              --notes "Android libmpv upgrade bundle: mpv 0.42.0 + FFmpeg 8.1.3 + libplacebo 7.387.0 (Vulkan + OpenGL ES) + libbluray 1.5.1, aligned with libmpv-darwin-build-upgrade."
+              --notes "Android libmpv upgrade bundle: mpv 0.42.0 + FFmpeg 8.1.3 + libplacebo 7.387.0 (Vulkan + OpenGL ES) + libbluray 1.5.1, aligned with libmpv-darwin-build-upgrade." || true
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
