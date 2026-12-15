@@ -1,6 +1,8 @@
 # --------------------------------------------------
 set -euxo pipefail
 
+. ./include/archs.sh
+
 if [ -d "deps" ]; then
   sudo rm -r deps
 fi
@@ -25,10 +27,10 @@ cp flavors/default.sh scripts/ffmpeg.sh
 zip -r debug-symbols-default.zip prefix/*/lib
 
 . ./include/depinfo.sh
-./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/arm64-v8a/usr/local/lib/libmpv.so
-./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/armeabi-v7a/usr/local/lib/libmpv.so
-./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/x86/usr/local/lib/libmpv.so
-./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/x86_64/usr/local/lib/libmpv.so
+for _pair in "${ARCH_PAIRS[@]}"; do
+  _abi=${_pair%%:*}
+  ./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/$_abi/usr/local/lib/libmpv.so
+done
 
 # --------------------------------------------------
 
@@ -39,17 +41,19 @@ sudo chmod +x gradlew
 
 unzip -o app/build/outputs/apk/release/app-release.apk -d app/build/outputs/apk/release
 
-cp ../../prefix/arm64-v8a/usr/local/lib/libmpv.so      app/build/outputs/apk/release/lib/arm64-v8a
-cp ../../prefix/armeabi-v7a/usr/local/lib/libmpv.so    app/build/outputs/apk/release/lib/armeabi-v7a
-cp ../../prefix/x86/usr/local/lib/libmpv.so            app/build/outputs/apk/release/lib/x86
-cp ../../prefix/x86_64/usr/local/lib/libmpv.so         app/build/outputs/apk/release/lib/x86_64
+
+for _pair in "${ARCH_PAIRS[@]}"; do
+  _abi=${_pair%%:*}
+  cp ../../prefix/$_abi/usr/local/lib/libmpv.so app/build/outputs/apk/release/lib/$_abi
+done
 
 cd app/build/outputs/apk/release
 
-zip -r default-arm64-v8a.jar      lib/arm64-v8a/*.so
-zip -r default-armeabi-v7a.jar    lib/armeabi-v7a/*.so
-zip -r default-x86.jar            lib/x86/*.so
-zip -r default-x86_64.jar         lib/x86_64/*.so
+for _pair in "${ARCH_PAIRS[@]}"; do
+  _abi=${_pair%%:*}
+  zip -r default-$_abi.jar lib/$_abi/*.so
+done
+
 
 md5sum *.jar
 
