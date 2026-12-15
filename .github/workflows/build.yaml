@@ -59,7 +59,12 @@ jobs:
           FLAVOR: ${{ matrix.flavor }}
           TARGET_ARCHS: ${{ inputs.archs }}
         run: |
-          script="bundle_${FLAVOR//-/_}.sh"
+          case "$FLAVOR" in
+            default) script=bundle_default.sh ;;
+            full) script=bundle_full.sh ;;
+            encoders-gpl) script=bundle_encoders-gpl.sh ;;
+            *) echo "Unknown flavor: $FLAVOR" >&2; exit 1 ;;
+          esac
           chmod +x "$script"
           ./"$script"
 
