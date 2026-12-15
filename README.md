@@ -91,13 +91,26 @@ it and `media_kit` does not call it.
 `media_kit_video`'s `AndroidVideoController` now defaults to:
 
 ```
-vo=gpu-next  gpu-api=opengl  gpu-context=android  opengl-es=yes
+vo=gpu  gpu-api=opengl  gpu-context=android  opengl-es=yes
 hwdec=mediacodec,mediacodec-copy
 ```
 
-`vo=gpu-next` runs libplacebo (Dolby Vision P5/P8, HDR10, HLG tone mapping) on top of
-zero-copy 10-bit MediaCodec frames (`hwdec=mediacodec` via AImageReader + GLES
-external textures), falling back to `mediacodec-copy` when the device cannot import
-the hardware buffers.
+Two hardware-decoding realities shape this:
+
+* mpv's only Android zero-copy path is `hwdec=mediacodec` through `aimagereader`
+  (AImageReader -> `GL_TEXTURE_EXTERNAL_OES`), and it requires an OpenGL RA. It
+  therefore works with `vo=gpu` and **not** with `vo=gpu-next` (`ra_pl` is not a GL RA,
+  so the interop refuses to load and mpv falls back to software decoding).
+* `vo=gpu` still tone maps HDR10/HLG (`hdr-compute-peak`, `target-peak=135`,
+  `tone-mapping=bt.2390`, `target-prim=bt.709`, `target-trc=srgb`) and keeps 4K
+  playback on the hardware decoder.
+
+`vo=gpu-next` is fully available in this build (libplacebo 7.387 + glslang are static
+inside `libmpv.so`) and is the right choice for Dolby Vision P5/P8 and the best HDR
+handling, at the cost of software decoding. Pass it per player:
+
+```dart
+VideoControllerConfiguration(vo: 'gpu-next', hwdec: 'no')
+```
 
 Minimum Android version: **7.0 (API 24)** — required by `libvulkan.so`.
