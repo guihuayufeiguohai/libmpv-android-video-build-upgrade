@@ -78,10 +78,9 @@ it and `media_kit` does not call it.
 
 ## Build (GitHub Actions)
 
-* Push to `main` / tag `v*` builds all three flavours (`default`, `full`,
+* Tag pushes (`v*`) build all three flavours (`default`, `full`,
   `encoders-gpl`) in parallel for all four ABIs (`arm64-v8a`, `armeabi-v7a`,
-  `x86`, `x86_64`).
-* Tag pushes publish `default-<abi>.jar`, `full-<abi>.jar`,
+  `x86`, `x86_64`) and publish `default-<abi>.jar`, `full-<abi>.jar`,
   `encoders-gpl-<abi>.jar` and debug-symbol zips to a GitHub Release.
 * Manual `workflow_dispatch` accepts `flavor` (`all`/`default`/`full`/`encoders-gpl`)
   and `archs` (e.g. `arm64`) for quick iteration.
