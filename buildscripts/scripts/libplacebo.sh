@@ -73,7 +73,7 @@ DESTDIR="$prefix_dir" ninja -C $build install
 # mpv's C linker (which does not add libc++ automatically) resolves
 # everything, in dependency order.
 cat >> "$prefix_dir/lib/pkgconfig/libplacebo.pc" <<EOF
-Libs.private: -L/usr/local/lib -Wl,--start-group -lglslang -lSPIRV -lMachineIndependent -lOSDependent -lOGLCompiler -lGenericCodeGen -lglslang-default-resource-limits -Wl,--end-group -lvulkan -lc++_static -lc++abi -lm -ldl
+Libs.private: -lc++_static -lc++abi -lvulkan -lm -ldl
 EOF
 
 echo "--- libplacebo.pc feature variables ---"

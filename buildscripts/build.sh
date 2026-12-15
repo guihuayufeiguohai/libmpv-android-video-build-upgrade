@@ -89,9 +89,6 @@ setup_prefix () {
 buildtype = 'release'
 default_library = 'static'
 wrap_mode = 'nodownload'
-# libplacebo/glslang/uchardet are C++ static archives linked into libmpv.so
-# by the C linker; append the static libc++ runtime at the end of every link.
-c_link_args = ['-lc++_static', '-lc++abi']
 [binaries]
 c = '$CC'
 cpp = '$CXX'
