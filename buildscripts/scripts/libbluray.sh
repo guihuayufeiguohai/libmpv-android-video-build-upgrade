@@ -32,7 +32,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Dembed_udfread=false
 
 ninja -C $build -j$cores
-DESTDIR="$prefix_dir" ninja -C $build install
+ninja -C $build install
 
 test -f "$prefix_dir/lib/libbluray.a"
 test -f "$prefix_dir/lib/pkgconfig/libbluray.pc"

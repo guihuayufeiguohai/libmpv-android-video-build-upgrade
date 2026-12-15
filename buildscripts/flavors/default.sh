@@ -44,7 +44,6 @@ cpuflags=
 	--disable-demuxers \
 	--disable-parsers \
 	--disable-protocols \
-	--disable-devices \
 	--disable-filters \
 	--disable-doc \
 	--disable-avdevice \

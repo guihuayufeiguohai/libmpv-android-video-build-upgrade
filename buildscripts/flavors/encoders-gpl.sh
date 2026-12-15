@@ -49,7 +49,6 @@ cpuflags=
 	--enable-parsers \
 	\
 	--disable-protocols \
-	--disable-devices \
 	--disable-doc \
 	--disable-avdevice \
 	--disable-programs \

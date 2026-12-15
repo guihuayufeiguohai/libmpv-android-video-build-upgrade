@@ -67,7 +67,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Ddefault_library=static
 
 ninja -C $build -j$cores
-DESTDIR="$prefix_dir" ninja -C $build install
+ninja -C $build install
 
 # libplacebo.pc only lists -lplacebo; meson's pkg-config --static does not
 # emit the static glslang/C++ runtime link line on Android. Append it so

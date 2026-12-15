@@ -137,6 +137,6 @@ for feature in VULKAN LIBPLACEBO LIBBLURAY ANDROID_MEDIA_NDK EGL_ANDROID GL UCHA
 done
 
 ninja -C $build -j$cores
-DESTDIR="$prefix_dir" ninja -C $build install
+ninja -C $build install
 
 ln -sf "$prefix_dir"/lib/libmpv.so "$native_dir"
