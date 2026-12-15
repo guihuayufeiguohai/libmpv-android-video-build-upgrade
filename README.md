@@ -91,26 +91,27 @@ it and `media_kit` does not call it.
 `media_kit_video`'s `AndroidVideoController` now defaults to:
 
 ```
-vo=gpu  gpu-api=opengl  gpu-context=android  opengl-es=yes
+vo=gpu-next  gpu-api=opengl  gpu-context=android
 hwdec=mediacodec,mediacodec-copy
 ```
 
-Two hardware-decoding realities shape this:
+Hardware decoding is preserved on `gpu-next`: mpv's `hwdec_get_tex()` wraps the
+`GL_TEXTURE_EXTERNAL_OES` texture produced by the `aimagereader` interop into a
+libplacebo texture with `pl_opengl_wrap()`, so the zero-copy MediaCodec path and
+libplacebo tone mapping coexist (`vo=gpu` remains available and uses the same
+interop directly).
 
-* mpv's only Android zero-copy path is `hwdec=mediacodec` through `aimagereader`
-  (AImageReader -> `GL_TEXTURE_EXTERNAL_OES`), and it requires an OpenGL RA. It
-  therefore works with `vo=gpu` and **not** with `vo=gpu-next` (`ra_pl` is not a GL RA,
-  so the interop refuses to load and mpv falls back to software decoding).
-* `vo=gpu` still tone maps HDR10/HLG (`hdr-compute-peak`, `target-peak=135`,
-  `tone-mapping=bt.2390`, `target-prim=bt.709`, `target-trc=srgb`) and keeps 4K
-  playback on the hardware decoder.
+Dolby Vision on Android:
 
-`vo=gpu-next` is fully available in this build (libplacebo 7.387 + glslang are static
-inside `libmpv.so`) and is the right choice for Dolby Vision P5/P8 and the best HDR
-handling, at the cost of software decoding. Pass it per player:
-
-```dart
-VideoControllerConfiguration(vo: 'gpu-next', hwdec: 'no')
-```
+* **Profile 8** has an HDR10-compatible base layer, so MediaCodec decodes it in
+  hardware and libplacebo tone maps it as HDR10 (dynamic RPU metadata is not
+  available).
+* **Profile 5** is IPT-PQ-C2 with no HDR10 fallback, and MediaCodec/FFmpeg never
+  transport the DOVI RPU, so hardware-decoded Profile 5 has wrong colors.
+  `media_kit_video` detects `current-tracks/video/dolby-vision-profile == 5` and
+  sets `hwdec=no` for that title; FFmpeg then emits `AV_FRAME_DATA_DOVI_METADATA`
+  and libplacebo applies the full Dolby Vision reshaping + tone mapping.
+  (iOS gets Profile 5 in hardware because VideoToolbox decodes Dolby Vision
+  itself; Android has no equivalent path in FFmpeg's MediaCodec wrapper.)
 
 Minimum Android version: **7.0 (API 24)** — required by `libvulkan.so`.
