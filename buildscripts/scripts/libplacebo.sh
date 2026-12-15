@@ -45,7 +45,6 @@ export CXXFLAGS="-I$prefix_dir/include $CXXFLAGS"
 export PKG_CONFIG_PATH="$prefix_dir/lib/pkgconfig:$PKG_CONFIG_PATH"
 
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
-	--prefix="$prefix_dir" \
 	-Ddemos=false \
 	-Dtests=false \
 	-Dbench=false \
@@ -67,14 +66,14 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Ddefault_library=static
 
 ninja -C $build -j$cores
-ninja -C $build install
+DESTDIR="$prefix_dir" ninja -C $build install
 
 # libplacebo.pc only lists -lplacebo; meson's pkg-config --static does not
 # emit the static glslang/C++ runtime link line on Android. Append it so
 # mpv's C linker (which does not add libc++ automatically) resolves
 # everything, in dependency order.
 cat >> "$prefix_dir/lib/pkgconfig/libplacebo.pc" <<EOF
-Libs.private: -L$prefix_dir/lib -Wl,--start-group -lglslang -lSPIRV -lMachineIndependent -lOSDependent -lOGLCompiler -lGenericCodeGen -lglslang-default-resource-limits -Wl,--end-group -lvulkan -lc++_static -lc++abi -lm -ldl
+Libs.private: -L/usr/local/lib -Wl,--start-group -lglslang -lSPIRV -lMachineIndependent -lOSDependent -lOGLCompiler -lGenericCodeGen -lglslang-default-resource-limits -Wl,--end-group -lvulkan -lc++_static -lc++abi -lm -ldl
 EOF
 
 echo "--- libplacebo.pc feature variables ---"

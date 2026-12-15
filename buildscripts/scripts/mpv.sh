@@ -24,7 +24,6 @@ export PKG_CONFIG_PATH="$prefix_dir/lib/pkgconfig:$PKG_CONFIG_PATH"
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	--prefer-static \
 	--default-library shared \
-	--prefix="$prefix_dir" \
 	-Dgpl=false \
 	-Dlibmpv=true \
 	-Dcplayer=false \
@@ -137,6 +136,6 @@ for feature in VULKAN LIBPLACEBO LIBBLURAY ANDROID_MEDIA_NDK EGL_ANDROID GL UCHA
 done
 
 ninja -C $build -j$cores
-ninja -C $build install
+DESTDIR="$prefix_dir" ninja -C $build install
 
 ln -sf "$prefix_dir"/lib/libmpv.so "$native_dir"

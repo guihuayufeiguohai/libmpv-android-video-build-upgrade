@@ -17,9 +17,8 @@ fi
 unset CC CXX # meson wants these unset
 
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
-	--prefix="$prefix_dir" \
 	-Ddefault_library=static \
 	-Denable_examples=false
 
 ninja -C $build -j$cores
-ninja -C $build install
+DESTDIR="$prefix_dir" ninja -C $build install

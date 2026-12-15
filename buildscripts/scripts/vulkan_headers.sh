@@ -21,7 +21,7 @@ cp -r ../../deps/vulkan_headers/include/vk_video "$prefix_dir/include/"
 cp ../../deps/vulkan_headers/registry/vk.xml "$prefix_dir/share/vulkan/registry/vk.xml"
 
 cat > "$prefix_dir/lib/pkgconfig/vulkan.pc" <<EOF
-prefix=$prefix_dir
+prefix=/usr/local
 includedir=\${prefix}/include
 Name: vulkan
 Description: Vulkan headers and Android loader stub

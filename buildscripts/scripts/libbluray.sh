@@ -19,7 +19,6 @@ unset CC CXX # meson wants these unset
 # libbluray 1.5.1: static, no BD-J / tools / fonts; same flags as darwin's
 # mk-pkg-libbluray (minus the darwin-only DiskArbitration patch).
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
-	--prefix="$prefix_dir" \
 	-Ddefault_library=static \
 	-Denable_docs=false \
 	-Denable_tools=false \
@@ -32,7 +31,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Dembed_udfread=false
 
 ninja -C $build -j$cores
-ninja -C $build install
+DESTDIR="$prefix_dir" ninja -C $build install
 
 test -f "$prefix_dir/lib/libbluray.a"
 test -f "$prefix_dir/lib/pkgconfig/libbluray.pc"

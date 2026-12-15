@@ -23,7 +23,7 @@ cmake -S . -B "$build" -G Ninja \
 	-DANDROID_PLATFORM=android-24 \
 	-DANDROID_STL=c++_static \
 	-DCMAKE_BUILD_TYPE=Release \
-	-DCMAKE_INSTALL_PREFIX="$prefix_dir" \
+	-DCMAKE_INSTALL_PREFIX=/usr/local \
 	-DCMAKE_INSTALL_LIBDIR=lib \
 	-DBUILD_SHARED_LIBS=OFF \
 	-DENABLE_OPT=OFF \
@@ -35,7 +35,7 @@ cmake -S . -B "$build" -G Ninja \
 	-DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
 cmake --build "$build" --parallel "$cores"
-cmake --install "$build"
+cmake --install "$build" --prefix "$prefix_dir"
 
 test -f "$prefix_dir/lib/libglslang.a"
 test -f "$prefix_dir/lib/libSPIRV.a"
