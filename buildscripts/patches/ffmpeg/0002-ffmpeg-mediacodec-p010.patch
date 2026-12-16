@@ -1,0 +1,143 @@
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 92428e8..e2fb652 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -178,6 +178,53 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+ 
+ 
+ 
++void ff_mediacodec_sw_buffer_copy_yuv420_p010(AVCodecContext *avctx,
++                                              MediaCodecDecContext *s,
++                                              uint8_t *data,
++                                              size_t size,
++                                              FFAMediaCodecBufferInfo *info,
++                                              AVFrame *frame)
++{
++    int i;
++    const int stride = s->stride; /* bytes per row, 2 per sample */
++    const int chroma_h = AV_CEIL_RSHIFT(avctx->height, 1);
++    const size_t need = (size_t)s->slice_height * stride +
++                        (size_t)chroma_h * stride;
++
++    if (info->offset < 0 || (size_t)info->offset + need > size) {
++        av_log(avctx, AV_LOG_ERROR, "P010 buffer too small\n");
++        return;
++    }
++
++    for (i = 0; i < 2; i++) {
++        int height;
++        int width = avctx->width * 2;
++        uint8_t *src = data + info->offset;
++        uint8_t *dst = frame->data[i];
++
++        if (i == 0) {
++            height = avctx->height;
++            src += s->crop_top * stride + s->crop_left * 2;
++        } else {
++            height = chroma_h;
++            src += s->slice_height * stride;
++            /* chroma is subsampled: crop_top is in luma rows */
++            src += (s->crop_top / 2) * stride + s->crop_left * 2;
++        }
++
++        if (frame->linesize[i] == stride) {
++            memcpy(dst, src, (size_t)height * stride);
++            continue;
++        }
++
++        for (int j = 0; j < height; j++) {
++            memcpy(dst, src, FFMIN(width, frame->linesize[i]));
++            src += stride;
++            dst += frame->linesize[i];
++        }
++    }
++}
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                             MediaCodecDecContext *s,
+                                                             uint8_t *data,
+diff --git a/libavcodec/mediacodec_sw_buffer.h b/libavcodec/mediacodec_sw_buffer.h
+index 574fb52..8a7cec1 100644
+--- a/libavcodec/mediacodec_sw_buffer.h
++++ b/libavcodec/mediacodec_sw_buffer.h
+@@ -45,6 +45,13 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+                                                      FFAMediaCodecBufferInfo *info,
+                                                      AVFrame *frame);
+ 
++void ff_mediacodec_sw_buffer_copy_yuv420_p010(AVCodecContext *avctx,
++                                              MediaCodecDecContext *s,
++                                              uint8_t *data,
++                                              size_t size,
++                                              FFAMediaCodecBufferInfo *info,
++                                              AVFrame *frame);
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                      MediaCodecDecContext *s,
+                                                      uint8_t *data,
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index ea9362b..c124b86 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -239,6 +239,9 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
+         }
+     }
+ 
++    if (sps && sps->bit_depth > 8)
++        avctx->bits_per_raw_sample = sps->bit_depth;
++
+     if (vps && pps && sps) {
+         uint8_t *data;
+         int data_size;
+@@ -452,7 +455,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     s->ctx->use_ndk_codec = s->use_ndk_codec;
+ 
+     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
+-        s->ctx = NULL;
++        av_freep(&s->ctx);
+         goto done;
+     }
+ 
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 31da7ff..98213ee 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -191,6 +191,7 @@ static uint64_t mcdec_map_channel_mask(AVCodecContext *avctx,
+ 
+ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
++    COLOR_FormatYUV420P010                                = 0x36,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+@@ -209,6 +210,7 @@ static const struct {
+ } color_formats[] = {
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
++    { COLOR_FormatYUV420P010,                                AV_PIX_FMT_P010    },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+@@ -490,6 +492,9 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+     case COLOR_FormatYUV420Planar:
+         ff_mediacodec_sw_buffer_copy_yuv420_planar(avctx, s, data, size, info, frame);
+         break;
++    case COLOR_FormatYUV420P010:
++        ff_mediacodec_sw_buffer_copy_yuv420_p010(avctx, s, data, size, info, frame);
++        break;
+     case COLOR_FormatYUV420SemiPlanar:
+     case COLOR_QCOM_FormatYUV420SemiPlanar:
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+@@ -850,6 +855,13 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     if (ret < 0)
+         goto fail;
+ 
++    /* Surface output is already converted by the codec */
++    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO && !s->surface &&
++        avctx->bits_per_raw_sample > 8) {
++        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUV420P010);
++        av_log(avctx, AV_LOG_DEBUG, "Requesting 10-bit (P010) output\n");
++    }
++
+     status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
+     if (status < 0) {
+         char *desc = ff_AMediaFormat_toString(format);

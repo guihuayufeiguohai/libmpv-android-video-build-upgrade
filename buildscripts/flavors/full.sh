@@ -16,9 +16,10 @@ fi
 # tarball, not a git checkout, so patch.sh skips it; apply here instead.
 # Guarded so it only runs once across archs.
 #  0001 - mediacodec_dovi.c: re-attach the DV RPU to hardware frames
-#  (the Dolby Vision repr fix for hard decode lives in mpv patch 0033)
+#  0002 - mediacodec P010 (10-bit) byte-buffer output for the mediacodec-copy path
 if [ ! -f .dovi_patched ]; then
 	patch -p1 < ../../patches/ffmpeg/0001-ffmpeg-mediacodec-dovi.patch
+	patch -p1 < ../../patches/ffmpeg/0002-ffmpeg-mediacodec-p010.patch
 	touch .dovi_patched
 fi
 
