@@ -12,11 +12,15 @@ else
 	exit 255
 fi
 
-# Apply the Dolby Vision RPU passthrough patch for the MediaCodec decoders
-# (mediacodec_dovi.c). FFmpeg is a tarball, not a git checkout, so patch.sh
-# skips it; apply here instead. Guarded so it only runs once across archs.
+# Apply the Dolby Vision patches for the MediaCodec decoders. FFmpeg is a
+# tarball, not a git checkout, so patch.sh skips it; apply here instead.
+# Guarded so it only runs once across archs.
+#  0001 - mediacodec_dovi.c: re-attach the DV RPU to hardware frames
+#  0002 - mediacodecdec.c: propagate BT.2020/PQ color metadata to MediaFormat
+#         (fixes green/tinted HDR & DV when MediaCodec falls back to BT.601)
 if [ ! -f .dovi_patched ]; then
 	patch -p1 < ../../patches/ffmpeg/0001-ffmpeg-mediacodec-dovi.patch
+	patch -p1 < ../../patches/ffmpeg/0002-ffmpeg-mediacodec-color-metadata.patch
 	touch .dovi_patched
 fi
 
