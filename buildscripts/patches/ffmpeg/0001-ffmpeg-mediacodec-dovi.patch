@@ -22,10 +22,10 @@ index 1410bd8..7313f6f 100644
  SKIPHEADERS-$(CONFIG_NVENC)            += nvenc.h
 diff --git a/libavcodec/mediacodec_dovi.c b/libavcodec/mediacodec_dovi.c
 new file mode 100644
-index 0000000..f3cee3e
+index 0000000..821c156
 --- /dev/null
 +++ b/libavcodec/mediacodec_dovi.c
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,296 @@
 +/*
 + * Dolby Vision RPU passthrough for AMediaCodec hardware decoders
 + *
@@ -45,15 +45,23 @@ index 0000000..f3cee3e
 + *                                      (the actual IPT-PQ-C2 colour reshaping)
 + * )
 + *
-+ * mpv's mp_image_from_av_frame() then picks up both side-data types
-+ * automatically, so libplacebo reshapes the colour on the GPU with no mpv
-+ * changes. This follows the approach discussed on the FFmpeg-devel list
-+ * (RFC "avcodec/mediacodec: where should the Dolby Vision RPU come from?",
-+ * Clemens Wasser, 2026-11-11). Decode-only; no dovi_rpuenc dependency.
++ * Important: MediaCodec outputs frames in presentation order, while packets
++ * are submitted in decode order (B-frames) and the decoder keeps several
++ * frames in flight. Attaching the *current* parser state at receive time
++ * therefore gives a frame the RPU of some other frame, which shows up as
++ * per-frame brightness/colour flicker with dynamic Dolby Vision metadata.
++ * Instead, every parsed RPU is snapshotted (ff_dovi_get_metadata) together
++ * with the packet PTS and queued; attach_frame() then matches the output
++ * frame's PTS against the queue.
 + *
-+ * Wrap the three calls below into mediacodecdec_common.c.
++ * mpv's mp_image_from_av_frame() picks up both side-data types automatically,
++ * so libplacebo reshapes the colour on the GPU with no mpv changes. This
++ * follows the approach discussed on the FFmpeg-devel list (RFC
++ * "avcodec/mediacodec: where should the Dolby Vision RPU come from?",
++ * Clemens Wasser, 2026-11-11). Decode-only; no dovi_rpuenc dependency.
 + */
 +
++#include <inttypes.h>
 +#include <string.h>
 +
 +#include "libavutil/avassert.h"
@@ -70,32 +78,58 @@ index 0000000..f3cee3e
 + * same value as the HEVC decoder's HEVC_NAL_UNSPEC62). */
 +#define HEVC_NAL_DOVI_RPU 62
 +
++static void dovi_pending_free(MediaCodecDOVIPending *e)
++{
++    av_buffer_unref(&e->rpu_buf);
++    av_buffer_unref(&e->meta_buf);
++    e->pts = AV_NOPTS_VALUE;
++}
++
++static void dovi_pending_clear(MediaCodecDOVIContext *c)
++{
++    for (int i = 0; i < c->nb_pending; i++)
++        dovi_pending_free(&c->pending[i]);
++    c->nb_pending = 0;
++}
++
++static void dovi_pending_drop_first(MediaCodecDOVIContext *c)
++{
++    dovi_pending_free(&c->pending[0]);
++    c->nb_pending--;
++    if (c->nb_pending > 0)
++        memmove(&c->pending[0], &c->pending[1],
++                c->nb_pending * sizeof(c->pending[0]));
++    c->pending[c->nb_pending] = (MediaCodecDOVIPending){ .pts = AV_NOPTS_VALUE };
++}
++
 +void ff_mediacodec_dovi_ctx_init(MediaCodecDOVIContext *c, void *logctx)
 +{
++    memset(c, 0, sizeof(*c));
 +    c->dovi_ctx.logctx = logctx;
-+    c->rpu_buf = NULL;
-+    c->has_rpu = 0;
++    for (int i = 0; i < MEDIACODEC_DOVI_MAX_PENDING; i++)
++        c->pending[i].pts = AV_NOPTS_VALUE;
 +}
 +
 +void ff_mediacodec_dovi_ctx_unref(MediaCodecDOVIContext *c)
 +{
++    dovi_pending_clear(c);
 +    ff_dovi_ctx_unref(&c->dovi_ctx);
-+    av_buffer_unref(&c->rpu_buf);
 +    c->has_rpu = 0;
 +}
 +
 +void ff_mediacodec_dovi_ctx_flush(MediaCodecDOVIContext *c)
 +{
++    dovi_pending_clear(c);
 +    ff_dovi_ctx_flush(&c->dovi_ctx);
-+    av_buffer_unref(&c->rpu_buf);
 +    /* has_rpu persists across flush: configuration is stream-wide. */
 +}
 +
 +/**
 + * Scan an Annex-B HEVC packet for the Dolby Vision RPU NAL (type 62),
 + * matching the HEVC software decoder's behaviour (RPU is the last non-EOB
-+ * NAL of the access unit): parse it into the DOVIContext and cache the raw
-+ * payload. Call this in ff_mediacodec_dec_send() before queueing a packet.
++ * NAL of the access unit): parse it into the DOVIContext and queue a
++ * snapshot (raw RPU + parsed AVDOVIMetadata) keyed by the packet PTS.
++ * Call this in ff_mediacodec_dec_send() before queueing a packet.
 + *
 + * Returns 0 on success (an RPU was found and parsed), AVERROR(ENOENT) if
 + * this packet carried no RPU, or a negative error code on failure.
@@ -104,6 +138,8 @@ index 0000000..f3cee3e
 +{
 +    H2645Packet h2645 = { 0 };
 +    const H2645NAL *rpu_nal = NULL;
++    AVBufferRef *rpu_buf = NULL, *meta_buf = NULL;
++    MediaCodecDOVIPending *e;
 +    int ret;
 +
 +    if (!pkt || !pkt->data || pkt->size <= 0)
@@ -141,7 +177,8 @@ index 0000000..f3cee3e
 +    }
 +
 +    av_log(c->dovi_ctx.logctx, AV_LOG_DEBUG,
-+           "mediacodec dovi: RPU NAL found (size %d)\n", rpu_nal->size);
++           "mediacodec dovi: RPU NAL found (size %d, pts=%"PRId64")\n",
++           rpu_nal->size, pkt->pts);
 +
 +    /* The NAL header is 2 bytes; pass the payload to the parser, exactly as
 +     * hevcdec does (ff_dovi_rpu_parse(&ctx, nal->data + 2, nal->size - 2)). */
@@ -153,60 +190,144 @@ index 0000000..f3cee3e
 +        goto done;
 +    }
 +
-+    /* Cache the raw RPU payload for AV_FRAME_DATA_DOVI_RPU_BUFFER. */
-+    av_buffer_unref(&c->rpu_buf);
++    /* Raw RPU payload for AV_FRAME_DATA_DOVI_RPU_BUFFER. */
 +    if (rpu_nal->raw_size > 2) {
-+        c->rpu_buf = av_buffer_alloc(rpu_nal->raw_size - 2);
-+        if (c->rpu_buf)
-+            memcpy(c->rpu_buf->data, rpu_nal->raw_data + 2, rpu_nal->raw_size - 2);
++        rpu_buf = av_buffer_alloc(rpu_nal->raw_size - 2);
++        if (!rpu_buf) {
++            ret = AVERROR(ENOMEM);
++            goto done;
++        }
++        memcpy(rpu_buf->data, rpu_nal->raw_data + 2, rpu_nal->raw_size - 2);
 +    }
++
++    /* Snapshot the parsed metadata now: the frame this RPU belongs to may
++     * only be output several packets later. */
++    {
++        AVDOVIMetadata *meta = NULL;
++        int size = ff_dovi_get_metadata(&c->dovi_ctx, &meta);
++        if (size < 0) {
++            ret = size;
++            goto done;
++        }
++        if (size > 0) {
++            meta_buf = av_buffer_create((uint8_t *)meta, size, NULL, NULL, 0);
++            if (!meta_buf) {
++                av_free(meta);
++                ret = AVERROR(ENOMEM);
++                goto done;
++            }
++        }
++    }
++
++    /* A retried send() of the same packet refreshes the last entry instead
++     * of queueing it twice. */
++    if (c->nb_pending > 0 && c->pending[c->nb_pending - 1].pts == pkt->pts) {
++        e = &c->pending[c->nb_pending - 1];
++        av_buffer_unref(&e->rpu_buf);
++        av_buffer_unref(&e->meta_buf);
++    } else {
++        if (c->nb_pending >= MEDIACODEC_DOVI_MAX_PENDING) {
++            av_log(c->dovi_ctx.logctx, AV_LOG_WARNING,
++                   "mediacodec dovi: pending RPU queue full, dropping oldest\n");
++            dovi_pending_drop_first(c);
++        }
++        e = &c->pending[c->nb_pending++];
++    }
++    e->pts = pkt->pts;
++    e->rpu_buf = rpu_buf;
++    e->meta_buf = meta_buf;
++    rpu_buf = meta_buf = NULL; /* ownership moved to the queue */
 +
 +    c->has_rpu = 1;
 +    ret = 0;
 +
 +done:
++    av_buffer_unref(&rpu_buf);
++    av_buffer_unref(&meta_buf);
 +    ff_h2645_packet_uninit(&h2645);
 +    return ret;
 +}
 +
 +/**
-+ * Attach the cached Dolby Vision RPU + parsed metadata to an output frame.
-+ * Call this in ff_mediacodec_dec_receive() right after a frame has been
-+ * produced (wrapped surface or byte buffer), before returning it.
++ * Attach the Dolby Vision RPU + parsed metadata belonging to an output
++ * frame. Call this in ff_mediacodec_dec_receive() right after a frame has
++ * been produced (wrapped surface or byte buffer), before returning it.
++ *
++ * The pending entry whose PTS matches frame->pts is used (nearest entry if
++ * the PTS differs by a rounding tick); each entry is consumed once.
 + *
 + * Attaches, when an RPU is available:
 + *   - AV_FRAME_DATA_DOVI_RPU_BUFFER (raw RPU), and
-+ *   - AV_FRAME_DATA_DOVI_METADATA   (parsed AVDOVIMetadata, via
-+ *     ff_dovi_attach_side_data), exactly like hevcdec.
++ *   - AV_FRAME_DATA_DOVI_METADATA   (parsed AVDOVIMetadata), exactly like
++ *     hevcdec.
 + *
 + * Returns 0, or a negative error on allocation failure.
 + */
 +int ff_mediacodec_dovi_attach_frame(MediaCodecDOVIContext *c, AVFrame *frame)
 +{
-+    int ret;
++    MediaCodecDOVIPending e = { .pts = AV_NOPTS_VALUE };
++    int best = -1;
 +
-+    if (!c->has_rpu || !frame)
++    if (!c->has_rpu || !frame || c->nb_pending <= 0)
 +        return 0;
 +
-+    if (c->rpu_buf) {
-+        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER,
-+                                             c->rpu_buf))
-+            return AVERROR(ENOMEM);
-+        c->rpu_buf = NULL;
++    /* Match by PTS: MediaCodec outputs frames in presentation order while
++     * packets were queued in decode order. */
++    if (frame->pts != AV_NOPTS_VALUE) {
++        int64_t best_diff = INT64_MAX;
++        for (int i = 0; i < c->nb_pending; i++) {
++            int64_t pts = c->pending[i].pts;
++            int64_t diff;
++            if (pts == AV_NOPTS_VALUE)
++                continue;
++            diff = pts > frame->pts ? pts - frame->pts : frame->pts - pts;
++            if (diff < best_diff) {
++                best_diff = diff;
++                best = i;
++                if (diff == 0)
++                    break;
++            }
++        }
++        if (best >= 0 && best_diff != 0)
++            av_log(c->dovi_ctx.logctx, AV_LOG_DEBUG,
++                   "mediacodec dovi: frame pts=%"PRId64" matched rpu pts=%"PRId64
++                   " (diff=%"PRId64")\n",
++                   frame->pts, c->pending[best].pts, best_diff);
 +    }
++    if (best < 0)
++        best = 0; /* PTS unknown: fall back to queue order */
 +
-+    ret = ff_dovi_attach_side_data(&c->dovi_ctx, frame);
-+    if (ret < 0)
-+        return ret;
++    e = c->pending[best];
++    c->nb_pending--;
++    if (best < c->nb_pending)
++        memmove(&c->pending[best], &c->pending[best + 1],
++                (c->nb_pending - best) * sizeof(c->pending[0]));
++    c->pending[c->nb_pending] = (MediaCodecDOVIPending){ .pts = AV_NOPTS_VALUE };
++
++    if (e.rpu_buf) {
++        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER,
++                                             e.rpu_buf)) {
++            av_buffer_unref(&e.rpu_buf);
++            av_buffer_unref(&e.meta_buf);
++            return AVERROR(ENOMEM);
++        }
++    }
++    if (e.meta_buf) {
++        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_METADATA,
++                                             e.meta_buf)) {
++            av_buffer_unref(&e.meta_buf);
++            return AVERROR(ENOMEM);
++        }
++    }
 +
 +    return 0;
 +}
 diff --git a/libavcodec/mediacodec_dovi.h b/libavcodec/mediacodec_dovi.h
 new file mode 100644
-index 0000000..406e623
+index 0000000..8817012
 --- /dev/null
 +++ b/libavcodec/mediacodec_dovi.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,56 @@
 +/*
 + * Dolby Vision RPU passthrough for AMediaCodec hardware decoders
 + *
@@ -217,7 +338,7 @@ index 0000000..406e623
 + * decoder or P010 byte-buffer output.
 + *
 + * Integration (in mediacodecdec_common.c / mediacodecdec_common.h):
-+ *   - heap-embed a MediaCodecDOVIContext in MediaCodecDecContext
++ *   - embed a MediaCodecDOVIContext in MediaCodecDecContext
 + *   - ff_mediacodec_dovi_ctx_init()       in ff_mediacodec_dec_init()
 + *   - ff_mediacodec_dovi_process_pkt()    in ff_mediacodec_dec_send()
 + *   - ff_mediacodec_dovi_attach_frame()   in ff_mediacodec_dec_receive()
@@ -228,16 +349,29 @@ index 0000000..406e623
 +#ifndef AVCODEC_MEDIACODEC_DOVI_H
 +#define AVCODEC_MEDIACODEC_DOVI_H
 +
++#include <stdint.h>
++
 +#include "avcodec.h"
 +#include "dovi_rpu.h"
++
++/* Maximum number of parsed RPUs waiting for their output frame. MediaCodec
++ * reorders frames (B-frames) and buffers several frames internally, so a
++ * small queue is needed to pair each output frame with its own RPU. */
++#define MEDIACODEC_DOVI_MAX_PENDING 64
++
++typedef struct MediaCodecDOVIPending {
++    int64_t pts;
++    AVBufferRef *rpu_buf;   /* raw RPU payload -> AV_FRAME_DATA_DOVI_RPU_BUFFER */
++    AVBufferRef *meta_buf;  /* AVDOVIMetadata  -> AV_FRAME_DATA_DOVI_METADATA */
++} MediaCodecDOVIPending;
 +
 +typedef struct MediaCodecDOVIContext {
 +    /* RPU / DV parser state shared with dovi_rpudec.c */
 +    DOVIContext dovi_ctx;
 +
-+    /* Raw RPU bytes (payload after the NAL header, start code removed) that
-+     * we cache to feed AV_FRAME_DATA_DOVI_RPU_BUFFER on the next frame. */
-+    AVBufferRef *rpu_buf;
++    /* Parsed RPUs waiting for their frame (queued in decode order). */
++    MediaCodecDOVIPending pending[MEDIACODEC_DOVI_MAX_PENDING];
++    int nb_pending;
 +
 +    /* Set once a parse succeeded; drives side-data attachment. */
 +    int has_rpu;
