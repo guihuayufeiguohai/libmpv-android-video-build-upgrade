@@ -1,0 +1,351 @@
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 1410bd8..7313f6f 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -99,7 +99,7 @@ OBJS-$(CONFIG_CBS_VP9)                 += cbs_vp9.o
+ OBJS-$(CONFIG_CELP_MATH)               += celp_math.o
+ OBJS-$(CONFIG_D3D12VA_ENCODE)          += d3d12va_encode.o hw_base_encode.o
+ OBJS-$(CONFIG_DEFLATE_WRAPPER)         += zlib_wrapper.o
+-OBJS-$(CONFIG_DOVI_RPUDEC)             += dovi_rpu.o dovi_rpudec.o
++OBJS-$(CONFIG_DOVI_RPUDEC)             += dovi_rpu.o dovi_rpudec.o mediacodec_dovi.o
+ OBJS-$(CONFIG_DOVI_RPUENC)             += dovi_rpu.o dovi_rpuenc.o
+ OBJS-$(CONFIG_ERROR_RESILIENCE)        += error_resilience.o
+ OBJS-$(CONFIG_EVCPARSE)                += evc_parse.o evc_ps.o
+@@ -1347,7 +1347,7 @@ SKIPHEADERS-$(CONFIG_LIBAOM)           += libaom.h
+ SKIPHEADERS-$(CONFIG_LIBJXL)           += libjxl.h
+ SKIPHEADERS-$(CONFIG_LIBVPX)           += libvpx.h
+ SKIPHEADERS-$(CONFIG_LIBWEBP_ENCODER)  += libwebpenc_common.h
+-SKIPHEADERS-$(CONFIG_MEDIACODEC)       += mediacodecdec_common.h mediacodec_surface.h mediacodec_wrapper.h mediacodec_sw_buffer.h
++SKIPHEADERS-$(CONFIG_MEDIACODEC)       += mediacodecdec_common.h mediacodec_surface.h mediacodec_wrapper.h mediacodec_sw_buffer.h mediacodec_dovi.h
+ SKIPHEADERS-$(CONFIG_MEDIAFOUNDATION)  += mf_utils.h
+ SKIPHEADERS-$(CONFIG_NVDEC)            += nvdec.h
+ SKIPHEADERS-$(CONFIG_NVENC)            += nvenc.h
+diff --git a/libavcodec/mediacodec_dovi.c b/libavcodec/mediacodec_dovi.c
+new file mode 100644
+index 0000000..f3cee3e
+--- /dev/null
++++ b/libavcodec/mediacodec_dovi.c
+@@ -0,0 +1,175 @@
++/*
++ * Dolby Vision RPU passthrough for AMediaCodec hardware decoders
++ *
++ * MediaCodec decodes the HEVC base layer of a Dolby Vision stream but never
++ * exposes the RPU to the application layer, and there is no hwaccel layer
++ * that could pass it back. Without the RPU, profile 5 content is rendered
++ * with the wrong colours because the IPTPQc2 mapping is never applied.
++ *
++ * This module scans the Annex-B packets fed to the MediaCodec decoder for
++ * the Dolby Vision RPU NAL unit (HEVC NAL type 62), parses it with the
++ * existing dovi_rpudec.c parser, and attaches the result to the decoded
++ * output frames exactly the way the HEVC software decoder does (see
++ * hevcdec.c decode_nal_units() / hevc_frame():
++ *   - AV_FRAME_DATA_DOVI_RPU_BUFFER  -> mpv pl_hdr_metadata_from_dovi_rpu()
++ *                                      (static PQ / mastering HDR metadata)
++ *   - AV_FRAME_DATA_DOVI_METADATA    -> mpv pl_map_avdovi_metadata()
++ *                                      (the actual IPT-PQ-C2 colour reshaping)
++ * )
++ *
++ * mpv's mp_image_from_av_frame() then picks up both side-data types
++ * automatically, so libplacebo reshapes the colour on the GPU with no mpv
++ * changes. This follows the approach discussed on the FFmpeg-devel list
++ * (RFC "avcodec/mediacodec: where should the Dolby Vision RPU come from?",
++ * Clemens Wasser, 2026-11-11). Decode-only; no dovi_rpuenc dependency.
++ *
++ * Wrap the three calls below into mediacodecdec_common.c.
++ */
++
++#include <string.h>
++
++#include "libavutil/avassert.h"
++#include "libavutil/frame.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/dovi_meta.h"
++
++#include "avcodec.h"
++#include "h2645_parse.h"
++#include "mediacodec_dovi.h"
++
++/* HEVC NAL unit type carrying the Dolby Vision RPU (ETSI TS 103 572 / RPU NAL,
++ * same value as the HEVC decoder's HEVC_NAL_UNSPEC62). */
++#define HEVC_NAL_DOVI_RPU 62
++
++void ff_mediacodec_dovi_ctx_init(MediaCodecDOVIContext *c, void *logctx)
++{
++    c->dovi_ctx.logctx = logctx;
++    c->rpu_buf = NULL;
++    c->has_rpu = 0;
++}
++
++void ff_mediacodec_dovi_ctx_unref(MediaCodecDOVIContext *c)
++{
++    ff_dovi_ctx_unref(&c->dovi_ctx);
++    av_buffer_unref(&c->rpu_buf);
++    c->has_rpu = 0;
++}
++
++void ff_mediacodec_dovi_ctx_flush(MediaCodecDOVIContext *c)
++{
++    ff_dovi_ctx_flush(&c->dovi_ctx);
++    av_buffer_unref(&c->rpu_buf);
++    /* has_rpu persists across flush: configuration is stream-wide. */
++}
++
++/**
++ * Scan an Annex-B HEVC packet for the Dolby Vision RPU NAL (type 62),
++ * matching the HEVC software decoder's behaviour (RPU is the last non-EOB
++ * NAL of the access unit): parse it into the DOVIContext and cache the raw
++ * payload. Call this in ff_mediacodec_dec_send() before queueing a packet.
++ *
++ * Returns 0 on success (an RPU was found and parsed), AVERROR(ENOENT) if
++ * this packet carried no RPU, or a negative error code on failure.
++ */
++int ff_mediacodec_dovi_process_pkt(MediaCodecDOVIContext *c, const AVPacket *pkt)
++{
++    H2645Packet h2645 = { 0 };
++    const H2645NAL *rpu_nal = NULL;
++    int ret;
++
++    if (!pkt || !pkt->data || pkt->size <= 0)
++        return AVERROR(ENOENT);
++
++    /* Split into NAL units. nal_length_size == 0 selects Annex-B (start
++     * code based) parsing, like the HEVC decoder uses for demuxed packets. */
++    ret = ff_h2645_packet_split(&h2645, pkt->data, pkt->size, c->dovi_ctx.logctx,
++                                0, AV_CODEC_ID_HEVC, 0);
++    if (ret < 0)
++        return ret;
++
++    /* Prefer the last NAL if it is an RPU (matches hevcdec: RPU is appended
++     * at the end of the AU), but fall back to any type-62 NAL. */
++    if (h2645.nb_nals) {
++        H2645NAL *last = &h2645.nals[h2645.nb_nals - 1];
++        if (last->type == HEVC_NAL_DOVI_RPU && last->size > 2 &&
++            !last->nuh_layer_id && !last->temporal_id)
++            rpu_nal = last;
++    }
++    if (!rpu_nal) {
++        for (int i = 0; i < h2645.nb_nals; i++) {
++            H2645NAL *nal = &h2645.nals[i];
++            if (nal->type == HEVC_NAL_DOVI_RPU && nal->size > 2 &&
++                !nal->nuh_layer_id && !nal->temporal_id) {
++                rpu_nal = nal;
++                break;
++            }
++        }
++    }
++
++    if (!rpu_nal) {
++        ret = AVERROR(ENOENT);
++        goto done;
++    }
++
++    av_log(c->dovi_ctx.logctx, AV_LOG_DEBUG,
++           "mediacodec dovi: RPU NAL found (size %d)\n", rpu_nal->size);
++
++    /* The NAL header is 2 bytes; pass the payload to the parser, exactly as
++     * hevcdec does (ff_dovi_rpu_parse(&ctx, nal->data + 2, nal->size - 2)). */
++    ret = ff_dovi_rpu_parse(&c->dovi_ctx, rpu_nal->data + 2, rpu_nal->size - 2, 0);
++    if (ret < 0) {
++        av_log(c->dovi_ctx.logctx, AV_LOG_WARNING,
++               "mediacodec dovi: error parsing RPU NAL (%d)\n", ret);
++        /* Parsing can fail on a malformed tail RPU; keep scanning later. */
++        goto done;
++    }
++
++    /* Cache the raw RPU payload for AV_FRAME_DATA_DOVI_RPU_BUFFER. */
++    av_buffer_unref(&c->rpu_buf);
++    if (rpu_nal->raw_size > 2) {
++        c->rpu_buf = av_buffer_alloc(rpu_nal->raw_size - 2);
++        if (c->rpu_buf)
++            memcpy(c->rpu_buf->data, rpu_nal->raw_data + 2, rpu_nal->raw_size - 2);
++    }
++
++    c->has_rpu = 1;
++    ret = 0;
++
++done:
++    ff_h2645_packet_uninit(&h2645);
++    return ret;
++}
++
++/**
++ * Attach the cached Dolby Vision RPU + parsed metadata to an output frame.
++ * Call this in ff_mediacodec_dec_receive() right after a frame has been
++ * produced (wrapped surface or byte buffer), before returning it.
++ *
++ * Attaches, when an RPU is available:
++ *   - AV_FRAME_DATA_DOVI_RPU_BUFFER (raw RPU), and
++ *   - AV_FRAME_DATA_DOVI_METADATA   (parsed AVDOVIMetadata, via
++ *     ff_dovi_attach_side_data), exactly like hevcdec.
++ *
++ * Returns 0, or a negative error on allocation failure.
++ */
++int ff_mediacodec_dovi_attach_frame(MediaCodecDOVIContext *c, AVFrame *frame)
++{
++    int ret;
++
++    if (!c->has_rpu || !frame)
++        return 0;
++
++    if (c->rpu_buf) {
++        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER,
++                                             c->rpu_buf))
++            return AVERROR(ENOMEM);
++        c->rpu_buf = NULL;
++    }
++
++    ret = ff_dovi_attach_side_data(&c->dovi_ctx, frame);
++    if (ret < 0)
++        return ret;
++
++    return 0;
++}
+diff --git a/libavcodec/mediacodec_dovi.h b/libavcodec/mediacodec_dovi.h
+new file mode 100644
+index 0000000..406e623
+--- /dev/null
++++ b/libavcodec/mediacodec_dovi.h
+@@ -0,0 +1,43 @@
++/*
++ * Dolby Vision RPU passthrough for AMediaCodec hardware decoders
++ *
++ * See mediacodec_dovi.c for a full description. This glue lets the MediaCodec
++ * hardware decoder emit the same Dolby Vision side data on its output frames
++ * that the HEVC software decoder produces, so mpv / libplacebo can do the
++ * IPT-PQ-C2 colour reshaping on the GPU without depending on a Dolby Vision
++ * decoder or P010 byte-buffer output.
++ *
++ * Integration (in mediacodecdec_common.c / mediacodecdec_common.h):
++ *   - heap-embed a MediaCodecDOVIContext in MediaCodecDecContext
++ *   - ff_mediacodec_dovi_ctx_init()       in ff_mediacodec_dec_init()
++ *   - ff_mediacodec_dovi_process_pkt()    in ff_mediacodec_dec_send()
++ *   - ff_mediacodec_dovi_attach_frame()   in ff_mediacodec_dec_receive()
++ *   - ff_mediacodec_dovi_ctx_flush()      in ff_mediacodec_dec_flush()
++ *   - ff_mediacodec_dovi_ctx_unref()      in ff_mediacodec_dec_close()
++ */
++
++#ifndef AVCODEC_MEDIACODEC_DOVI_H
++#define AVCODEC_MEDIACODEC_DOVI_H
++
++#include "avcodec.h"
++#include "dovi_rpu.h"
++
++typedef struct MediaCodecDOVIContext {
++    /* RPU / DV parser state shared with dovi_rpudec.c */
++    DOVIContext dovi_ctx;
++
++    /* Raw RPU bytes (payload after the NAL header, start code removed) that
++     * we cache to feed AV_FRAME_DATA_DOVI_RPU_BUFFER on the next frame. */
++    AVBufferRef *rpu_buf;
++
++    /* Set once a parse succeeded; drives side-data attachment. */
++    int has_rpu;
++} MediaCodecDOVIContext;
++
++void ff_mediacodec_dovi_ctx_init(MediaCodecDOVIContext *c, void *logctx);
++void ff_mediacodec_dovi_ctx_unref(MediaCodecDOVIContext *c);
++void ff_mediacodec_dovi_ctx_flush(MediaCodecDOVIContext *c);
++int  ff_mediacodec_dovi_process_pkt(MediaCodecDOVIContext *c, const AVPacket *pkt);
++int  ff_mediacodec_dovi_attach_frame(MediaCodecDOVIContext *c, AVFrame *frame);
++
++#endif /* AVCODEC_MEDIACODEC_DOVI_H */
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 9b91c8e..31da7ff 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -41,6 +41,7 @@
+ #include "mediacodec_sw_buffer.h"
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
++#include "mediacodec_dovi.h"
+ 
+ /**
+  * OMX.k3.video.decoder.avc, OMX.NVIDIA.* OMX.SEC.avc.dec and OMX.google
+@@ -836,6 +837,10 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     atomic_init(&s->serial, 1);
+     s->current_input_buffer = -1;
+ 
++#if CONFIG_DOVI_RPUDEC
++    ff_mediacodec_dovi_ctx_init(&s->dovi, avctx);
++#endif
++
+     if (avctx->codec_type == AVMEDIA_TYPE_AUDIO)
+         ret = mediacodec_dec_get_audio_codec(avctx, s, mime, format);
+     else if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+@@ -915,6 +920,15 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
+         return AVERROR_EOF;
+     }
+ 
++    /* Scan the packet for a Dolby Vision RPU NAL and cache the parsed
++     * metadata, so ff_mediacodec_dovi_attach_frame() can put it on the
++     * matching output frame. HEVC only (the RPU is an HEVC NAL type 62);
++     * non-HEVC streams: harmless no-op. */
++#if CONFIG_DOVI_RPUDEC
++    if (avctx->codec_id == AV_CODEC_ID_HEVC)
++        ff_mediacodec_dovi_process_pkt(&s->dovi, pkt);
++#endif
++
+     while (offset < pkt->size || (need_draining && !s->draining)) {
+         ssize_t index = s->current_input_buffer;
+         if (index < 0) {
+@@ -1040,6 +1054,16 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
+                 }
+             }
+ 
++            /* Attach Dolby Vision RPU + parsed metadata to the frame, mirroring
++             * what the HEVC software decoder produces. */
++#if CONFIG_DOVI_RPUDEC
++            ret = ff_mediacodec_dovi_attach_frame(&s->dovi, frame);
++            if (ret < 0) {
++                av_log(avctx, AV_LOG_ERROR, "Failed to attach Dolby Vision metadata\n");
++                return ret;
++            }
++#endif
++
+             s->output_buffer_count++;
+             return 0;
+         } else {
+@@ -1119,6 +1143,10 @@ int ff_mediacodec_dec_flush(AVCodecContext *avctx, MediaCodecDecContext *s)
+             return ret;
+         }
+ 
++#if CONFIG_DOVI_RPUDEC
++        ff_mediacodec_dovi_ctx_flush(&s->dovi);
++#endif
++
+         return 1;
+     }
+ 
+@@ -1141,6 +1169,9 @@ int ff_mediacodec_dec_close(AVCodecContext *avctx, MediaCodecDecContext *s)
+     }
+ 
+     ff_mediacodec_dec_unref(s);
++#if CONFIG_DOVI_RPUDEC
++    ff_mediacodec_dovi_ctx_unref(&s->dovi);
++#endif
+ 
+     return 0;
+ }
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 0ab2903..afa3a0c 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -33,6 +33,7 @@
+ 
+ #include "avcodec.h"
+ #include "mediacodec_wrapper.h"
++#include "mediacodec_dovi.h"
+ 
+ typedef struct MediaCodecDecContext {
+ 
+@@ -71,6 +72,9 @@ typedef struct MediaCodecDecContext {
+     atomic_int serial;
+ 
+     bool use_ndk_codec;
++
++    /* Dolby Vision RPU passthrough state (mediacodec_dovi.c) */
++    MediaCodecDOVIContext dovi;
+ } MediaCodecDecContext;
+ 
+ int ff_mediacodec_dec_init(AVCodecContext *avctx,

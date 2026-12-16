@@ -12,6 +12,14 @@ else
 	exit 255
 fi
 
+# Apply the Dolby Vision RPU passthrough patch for the MediaCodec decoders
+# (mediacodec_dovi.c). FFmpeg is a tarball, not a git checkout, so patch.sh
+# skips it; apply here instead. Guarded so it only runs once across archs.
+if [ ! -f .dovi_patched ]; then
+	patch -p1 < ../../patches/ffmpeg/0001-ffmpeg-mediacodec-dovi.patch
+	touch .dovi_patched
+fi
+
 mkdir -p _build$ndk_suffix
 cd _build$ndk_suffix
 
