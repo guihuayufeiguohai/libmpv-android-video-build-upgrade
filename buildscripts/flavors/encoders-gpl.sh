@@ -16,11 +16,9 @@ fi
 # tarball, not a git checkout, so patch.sh skips it; apply here instead.
 # Guarded so it only runs once across archs.
 #  0001 - mediacodec_dovi.c: re-attach the DV RPU to hardware frames
-#  0002 - mediacodecdec.c: propagate BT.2020/PQ color metadata to MediaFormat
-#         (fixes green/tinted HDR & DV when MediaCodec falls back to BT.601)
+#  (the Dolby Vision repr fix for hard decode lives in mpv patch 0033)
 if [ ! -f .dovi_patched ]; then
 	patch -p1 < ../../patches/ffmpeg/0001-ffmpeg-mediacodec-dovi.patch
-	patch -p1 < ../../patches/ffmpeg/0002-ffmpeg-mediacodec-color-metadata.patch
 	touch .dovi_patched
 fi
 
