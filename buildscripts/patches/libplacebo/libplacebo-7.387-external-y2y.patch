@@ -1,0 +1,103 @@
+diff -ruN libplacebo.orig/src/dispatch.c libplacebo/src/dispatch.c
+--- a/src/dispatch.c	2026-12-16 19:42:52.514567000 +0800
++++ b/src/dispatch.c	2026-12-16 19:43:59.780078400 +0800
+@@ -323,7 +323,7 @@
+ 
+     // Enable all extensions needed for different types of input
+     bool has_ssbo = false, has_ubo = false, has_img = false, has_texel = false,
+-         has_ext = false, has_nofmt = false, has_gather = false;
++         has_ext = false, has_nofmt = false, has_gather = false, has_y2y = false;
+     for (int i = 0; i < sh->descs.num; i++) {
+         switch (sh->descs.elem[i].desc.type) {
+         case PL_DESC_BUF_UNIFORM: has_ubo = true; break;
+@@ -348,6 +348,7 @@
+             case PL_SAMPLER_NORMAL: break;
+             case PL_SAMPLER_RECT: break;
+             case PL_SAMPLER_EXTERNAL: has_ext = true; break;
++            case PL_SAMPLER_EXTERNAL_Y2Y: has_ext = true; has_y2y = true; break;
+             case PL_SAMPLER_TYPE_COUNT: pl_unreachable();
+             }
+             break;
+@@ -374,6 +375,11 @@
+             ADD(pre, "#extension GL_OES_EGL_image_external : enable\n");
+         }
+     }
++    if (has_y2y) {
++        // __samplerExternal2DY2YEXT (raw YUV sampling of external OES
++        // textures, no implicit YUV->RGB conversion) lives in GL_EXT_YUV_target.
++        ADD(pre, "#extension GL_EXT_YUV_target : require\n");
++    }
+     if (has_nofmt)
+         ADD(pre, "#extension GL_EXT_shader_image_load_formatted : enable\n");
+     if (has_gather && !gpu->glsl.gles)
+@@ -479,6 +485,7 @@
+                 [PL_SAMPLER_NORMAL][3]  = "sampler3D",
+                 [PL_SAMPLER_RECT][2]    = "sampler2DRect",
+                 [PL_SAMPLER_EXTERNAL][2] = "samplerExternalOES",
++                [PL_SAMPLER_EXTERNAL_Y2Y][2] = "__samplerExternal2DY2YEXT",
+             };
+ 
+             pl_tex tex = sd->binding.object;
+diff -ruN libplacebo.orig/src/include/libplacebo/gpu.h libplacebo/src/include/libplacebo/gpu.h
+--- a/src/include/libplacebo/gpu.h	2026-12-16 19:42:52.595743100 +0800
++++ b/src/include/libplacebo/gpu.h	2026-12-16 19:43:02.700422400 +0800
+@@ -735,6 +735,9 @@
+     PL_SAMPLER_NORMAL,      // gsampler2D, gsampler3D etc.
+     PL_SAMPLER_RECT,        // gsampler2DRect
+     PL_SAMPLER_EXTERNAL,    // gsamplerExternalOES
++    // GL_EXT_YUV_target's __samplerExternal2DY2YEXT: samples an external OES
++    // texture as raw (y, u, v) instead of the implicit YUV->RGB conversion.
++    PL_SAMPLER_EXTERNAL_Y2Y,
+     PL_SAMPLER_TYPE_COUNT,
+ };
+ 
+diff -ruN libplacebo.orig/src/include/libplacebo/opengl.h libplacebo/src/include/libplacebo/opengl.h
+--- a/src/include/libplacebo/opengl.h	2026-12-16 19:42:52.603448700 +0800
++++ b/src/include/libplacebo/opengl.h	2026-12-16 19:43:13.219844300 +0800
+@@ -201,6 +201,12 @@
+ 
+     // The texture's GLint sized internal format (e.g. GL_RGBA16F). Required.
+     int iformat;
++
++    // If set, the texture is an external OES texture carrying YUV data that
++    // must be sampled with GL_EXT_YUV_target's __samplerExternal2DY2YEXT
++    // sampler, returning raw (y, u, v) instead of RGB-converted values.
++    // Only meaningful when `target` is GL_TEXTURE_EXTERNAL_OES.
++    bool external_y2y;
+ };
+ 
+ #define pl_opengl_wrap_params(...) (&(struct pl_opengl_wrap_params) { __VA_ARGS__ })
+diff -ruN libplacebo.orig/src/opengl/gpu_tex.c libplacebo/src/opengl/gpu_tex.c
+--- a/src/opengl/gpu_tex.c	2026-12-16 19:42:52.713028400 +0800
++++ b/src/opengl/gpu_tex.c	2026-12-16 19:43:29.940915800 +0800
+@@ -711,7 +711,10 @@
+             break;
+ 
+         case GL_TEXTURE_RECTANGLE: tex->sampler_type = PL_SAMPLER_RECT; break;
+-        case GL_TEXTURE_EXTERNAL_OES: tex->sampler_type = PL_SAMPLER_EXTERNAL; break;
++        case GL_TEXTURE_EXTERNAL_OES:
++            tex->sampler_type = params->external_y2y ? PL_SAMPLER_EXTERNAL_Y2Y
++                                                     : PL_SAMPLER_EXTERNAL;
++            break;
+ 
+         default:
+             PL_ERR(gpu, "Failed mapping texture target %u to any equivalent "
+@@ -724,6 +727,7 @@
+     bool can_fbo = tex_gl->texture &&
+                    (fmt->caps & PL_FMT_CAP_RENDERABLE) &&
+                    tex->sampler_type != PL_SAMPLER_EXTERNAL &&
++                   tex->sampler_type != PL_SAMPLER_EXTERNAL_Y2Y &&
+                    dims < 3;
+ 
+     if (can_fbo && !tex_gl->fbo) {
+diff -ruN libplacebo.orig/src/shaders.c libplacebo/src/shaders.c
+--- a/src/shaders.c	2026-12-16 19:42:52.773182400 +0800
++++ b/src/shaders.c	2026-12-16 19:44:10.145323600 +0800
+@@ -651,6 +651,7 @@
+     [PL_SAMPLER_NORMAL]     = "sampler2D",
+     [PL_SAMPLER_RECT]       = "sampler2DRect",
+     [PL_SAMPLER_EXTERNAL]   = "samplerExternalOES",
++    [PL_SAMPLER_EXTERNAL_Y2Y] = "__samplerExternal2DY2YEXT",
+ };
+ 
+ ident_t sh_subpass(pl_shader sh, pl_shader sub)

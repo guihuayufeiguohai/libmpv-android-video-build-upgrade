@@ -1,0 +1,129 @@
+diff --git a/video/img_format.c b/video/img_format.c
+index 8d2b0d0..c9c1dff 100644
+--- a/video/img_format.c
++++ b/video/img_format.c
+@@ -65,6 +65,15 @@ static const struct mp_imgfmt_entry mp_imgfmt_list[] = {
+             .flags = MP_IMGFLAG_NE | MP_IMGFLAG_RGB | MP_IMGFLAG_HWACCEL,
+         },
+     },
++    // Android Y2Y: one-plane 10-bit 4:4:4 YUV. All three components live on
++    // plane 0, matching the (y, u, v) returned by __samplerExternal2DY2YEXT.
++    [IMGFMT_ANDROID_Y2Y - IMGFMT_CUST_BASE] = {
++        .name = "android_y2y",
++        .desc = {
++            .flags = MP_IMGFLAG_COLOR_YUV,
++            .comps = { {0, 0, 10}, {0, 0, 10}, {0, 0, 10}, {0} },
++        },
++    },
+     [IMGFMT_YAP8 - IMGFMT_CUST_BASE] = {
+         .name = "yap8",
+         .desc = {
+diff --git a/video/img_format.h b/video/img_format.h
+index 8cc7788..a70439c 100644
+--- a/video/img_format.h
++++ b/video/img_format.h
+@@ -282,6 +282,12 @@ enum mp_imgfmt {
+     // Some may still map to AV_PIX_FMT_*.
+     IMGFMT_CUST_BASE,
+ 
++    // Android Y2Y: one-plane 10-bit 4:4:4 YUV as sampled from a
++    // GL_TEXTURE_EXTERNAL_OES texture with __samplerExternal2DY2YEXT
++    // (GL_EXT_YUV_target). The GPU texture returns raw (y, u, v) values and
++    // libplacebo decodes them as YUV, so Dolby Vision reshaping still runs.
++    IMGFMT_ANDROID_Y2Y,
++
+     // Planar gray/alpha.
+     IMGFMT_YAP8,
+     IMGFMT_YAP16,
+diff --git a/video/out/gpu/ra.h b/video/out/gpu/ra.h
+index d87b566..2bda871 100644
+--- a/video/out/gpu/ra.h
++++ b/video/out/gpu/ra.h
+@@ -146,6 +146,10 @@ struct ra_tex_params {
+     bool non_normalized;    // hack for GL_TEXTURE_RECTANGLE macOS idiocy
+                             // always set to false, except in macOS code
+     bool external_oes;      // hack for GL_TEXTURE_EXTERNAL_OES idiocy
++    // For external_oes textures: sample with __samplerExternal2DY2YEXT
++    // (GL_EXT_YUV_target) so the shader receives raw (y, u, v) instead of
++    // RGB-converted values. Requires libplacebo's PL_SAMPLER_EXTERNAL_Y2Y.
++    bool external_y2y;
+     // If non-NULL, the texture will be created with these contents. Using
+     // this does *not* require setting host_mutable. Otherwise, the initial
+     // data is undefined.
+diff --git a/video/out/hwdec/hwdec_aimagereader.c b/video/out/hwdec/hwdec_aimagereader.c
+index 55883c0..2c3a890 100644
+--- a/video/out/hwdec/hwdec_aimagereader.c
++++ b/video/out/hwdec/hwdec_aimagereader.c
+@@ -41,6 +41,10 @@ struct priv_owner {
+     AImageReader *reader;
+     jobject surface;
+     void *lib_handle;
++    // Whether the GL driver supports __samplerExternal2DY2YEXT
++    // (GL_EXT_YUV_target) and we can keep frames in the YUV domain.
++    // Otherwise we keep the legacy RGB0 OES path.
++    bool y2y;
+ 
+     media_status_t (*AImageReader_newWithUsage)(
+         int32_t, int32_t, int32_t, uint64_t, int32_t, AImageReader **);
+@@ -153,6 +157,15 @@ static int init(struct ra_hwdec *hw)
+     else
+         hw->glsl_extensions = es2_exts;
+ 
++    // Y2Y sampling (__samplerExternal2DY2YEXT) needs GL_EXT_YUV_target and
++    // ESSL3 external textures. When unavailable we keep the legacy RGB0
++    // path so non-Dolby-Vision playback keeps its zero-copy hardware decode.
++    p->y2y = gl_check_extension(gl->extensions, "GL_EXT_YUV_target") &&
++             gl_check_extension(gl->extensions, es3_exts[0]);
++    MP_VERBOSE(hw, "GL_EXT_YUV_target %s; using %s external sampling\n",
++               p->y2y ? "available" : "unavailable",
++               p->y2y ? "Y2Y" : "RGB0");
++
+     // This sets the upper bound for AImages we can acquire from this reader
+     // (incl. ones currently queued) at the same time.
+     // The documentation recommends a margin of 2 for acquireLatestImage to
+@@ -263,8 +276,24 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
+     o->AImageReader_setImageListener(o->reader, &listener);
+ 
+     mapper->dst_params = mapper->src_params;
+-    mapper->dst_params.imgfmt = IMGFMT_RGB0;
+     mapper->dst_params.hw_subfmt = 0;
++    if (o->y2y) {
++        // Keep the frame in the YUV domain: the external OES texture is
++        // sampled with __samplerExternal2DY2YEXT, which returns raw 10-bit
++        // (y, u, v) values. libplacebo then decodes YUV and applies the Dolby
++        // Vision reshaping; the old RGB0 dst format forced repr.sys = RGB and
++        // skipped it.
++        mapper->dst_params.imgfmt = IMGFMT_ANDROID_Y2Y;
++        // The sampler returns 10-bit values normalized to 0..1 with no
++        // padding bits, so do not inherit P010's bit shift from the decoder.
++        mapper->dst_params.repr.bits = (struct pl_bit_encoding) {
++            .sample_depth = 10,
++            .color_depth  = 10,
++            .bit_shift    = 0,
++        };
++    } else {
++        mapper->dst_params.imgfmt = IMGFMT_RGB0;
++    }
+ 
+     // texture creation
+     gl->GenTextures(1, &p->gl_texture);
+@@ -284,6 +313,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
+         .render_src = true,
+         .src_linear = true,
+         .external_oes = true,
++        .external_y2y = o->y2y,
+     };
+ 
+     if (params.format->ctype != RA_CTYPE_UNORM)
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index b6d6930..2ee2951 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -762,6 +762,7 @@ static pl_tex hwdec_get_tex(struct priv *p, struct ra_hwdec_mapper *mapper, int
+         struct pl_opengl_wrap_params par = {
+             .width = ratex->params.w,
+             .height = ratex->params.h,
++            .external_y2y = ratex->params.external_y2y,
+         };
+ 
+         ra_gl_get_format(ratex->params.format, &par.iformat,

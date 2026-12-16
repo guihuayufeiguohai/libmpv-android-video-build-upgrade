@@ -34,6 +34,11 @@ if [ ! -f .android_ready ]; then
 	# regression fix as darwin's mk-pkg-libplacebo360).
 	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-pq-black.patch
 
+	# Android Y2Y zero-copy: add a PL_SAMPLER_EXTERNAL_Y2Y sampler type that
+	# samples external OES textures as raw (y, u, v) via GL_EXT_YUV_target's
+	# __samplerExternal2DY2YEXT instead of the implicit YUV->RGB conversion.
+	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-external-y2y.patch
+
 	touch .android_ready
 fi
 
