@@ -357,7 +357,7 @@ index 0000000..8817012
 +/* Maximum number of parsed RPUs waiting for their output frame. MediaCodec
 + * reorders frames (B-frames) and buffers several frames internally, so a
 + * small queue is needed to pair each output frame with its own RPU. */
-+#define MEDIACODEC_DOVI_MAX_PENDING 64
++#define MEDIACODEC_DOVI_MAX_PENDING 512
 +
 +typedef struct MediaCodecDOVIPending {
 +    int64_t pts;
