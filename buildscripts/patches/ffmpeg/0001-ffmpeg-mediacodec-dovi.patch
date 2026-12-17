@@ -176,7 +176,7 @@ index 0000000..821c156
 +        goto done;
 +    }
 +
-+    av_log(c->dovi_ctx.logctx, AV_LOG_DEBUG,
++    av_log(c->dovi_ctx.logctx, AV_LOG_INFO,
 +           "mediacodec dovi: RPU NAL found (size %d, pts=%"PRId64")\n",
 +           rpu_nal->size, pkt->pts);
 +
@@ -289,7 +289,7 @@ index 0000000..821c156
 +            }
 +        }
 +        if (best >= 0 && best_diff != 0)
-+            av_log(c->dovi_ctx.logctx, AV_LOG_DEBUG,
++            av_log(c->dovi_ctx.logctx, AV_LOG_INFO,
 +                   "mediacodec dovi: frame pts=%"PRId64" matched rpu pts=%"PRId64
 +                   " (diff=%"PRId64")\n",
 +                   frame->pts, c->pending[best].pts, best_diff);
