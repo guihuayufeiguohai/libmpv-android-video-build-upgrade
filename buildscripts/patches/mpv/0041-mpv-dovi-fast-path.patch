@@ -27,7 +27,7 @@
      const struct gl_video_opts *opts = p->opts_cache->opts;
 +    // The fast path is only valid for Dolby Vision frames; every other
 +    // colour system keeps the generic libplacebo pipeline untouched.
-+    params.color_map_params.dovi_fast_path = opts->dovi_fast_path &&
++    pars->color_map_params.dovi_fast_path = opts->dovi_fast_path &&
 +        frame->current &&
 +        frame->current->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
      bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
