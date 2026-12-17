@@ -1,0 +1,24 @@
+--- a/src/include/libplacebo/utils/libav_internal.h
++++ b/src/include/libplacebo/utils/libav_internal.h
+@@ -1059,7 +1059,20 @@
+         pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, dovi_color->source_max_pq / 4095.0f);
+ 
+ #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 12, 100)
+-    if ((dovi_ext = av_dovi_find_level(metadata, 1))) {
++    /* Only Dolby Vision Profile 5 (vdr_rpu_profile == 0, full-range
++     * IPT-PQ-C2, no HDR10-compatible base layer) uses the per-scene L1
++     * max/avg_pq values as its tone-mapping reference. Profile 8 already
++     * carries static HDR10 mastering metadata (source_max_pq/source_min_pq
++     * above); feeding its dynamic L1 values into color->hdr.max_pq_y/
++     * avg_pq_y makes libplacebo use them as the tone-mapping CIE-Y input
++     * range, so the whole picture is re-normalised whenever L1 changes and
++     * visibly brightens/darkens (Dolby Vision P8 pumping). Leave the CIE-Y
++     * fields zero for P8 so the static HDR10 range is used. */
++    const AVDOVIRpuDataHeader *dovi_header = av_dovi_get_header(metadata);
++    const int dovi_use_l1 = dovi_header &&
++        dovi_header->vdr_rpu_profile == 0 &&
++        dovi_header->bl_video_full_range_flag;
++    if (dovi_use_l1 && (dovi_ext = av_dovi_find_level(metadata, 1))) {
+         color->hdr.max_pq_y = dovi_ext->l1.max_pq / 4095.0f;
+         color->hdr.avg_pq_y = dovi_ext->l1.avg_pq / 4095.0f;
+     }
