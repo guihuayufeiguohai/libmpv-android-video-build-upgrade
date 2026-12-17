@@ -1,0 +1,14 @@
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1996,7 +1996,10 @@
+     // linearly: trading some average brightness buys headroom for the tone
+     // mapping and the highlights, which gives far better results than
+     // compressing e.g. a 10000 nits source directly into a 203 nits target.
+-    if (obj && scene_avg > 0 && !params->inverse_tone_mapping &&
++    // Disabled: this dynamic exposure path uses DV L1 avg_pq as scene_avg,
++    // which makes the overall picture brightness pulse with Dolby Vision
++    // dynamic metadata (P8 shows multi-second bright/dark pulsing).
++    if (false && obj && scene_avg > 0 && !params->inverse_tone_mapping &&
+         tone.input_max > tone.output_max + 1e-4f)
+     {
+         // Smooth maximum of the display peak and a fixed perceptual (PQ)

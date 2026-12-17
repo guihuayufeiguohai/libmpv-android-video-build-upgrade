@@ -39,6 +39,11 @@ if [ ! -f .android_ready ]; then
 	# __samplerExternal2DY2YEXT instead of the implicit YUV->RGB conversion.
 	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-external-y2y.patch
 
+	# Disable libplacebo's dynamic tone map target: its exposure sweep uses
+	# DV L1 avg_pq as scene_avg, which makes the overall picture brightness
+	# pulse for several seconds at a time on Dolby Vision P8 content.
+	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-disable-dynamic-tonemap.patch
+
 	touch .android_ready
 fi
 
