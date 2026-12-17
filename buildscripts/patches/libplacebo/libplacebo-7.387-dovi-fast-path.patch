@@ -1,6 +1,37 @@
 --- a/src/shaders/colorspace.c
 +++ b/src/shaders/colorspace.c
-@@ -1883,6 +1883,76 @@
+@@ -22,6 +22,7 @@
+ #include "shaders.h"
+ 
+ #include <libplacebo/shaders/colorspace.h>
++#include <libplacebo/gamut_mapping.h>
+ 
+ void pl_shader_set_alpha(pl_shader sh, struct pl_color_repr *repr,
+                          enum pl_alpha_mode mode)
+@@ -1129,6 +1130,14 @@
+         pl_shader_obj lut;
+     } gamut;
+ 
++    // Dolby Vision fast-path RGB gamut LUT state (mode A)
++    struct {
++        pl_shader_obj lut;
++        struct pl_gamut_map_params params;
++        float max_norm;
++        int size;
++    } dovi;
++
+     // Peak detection state
+     struct {
+         struct pl_peak_detect_params params;    // currently active parameters
+@@ -1163,6 +1172,7 @@
+     struct sh_color_map_obj *obj = ptr;
+     pl_shader_obj_destroy(&obj->tone.lut);
+     pl_shader_obj_destroy(&obj->gamut.lut);
++    pl_shader_obj_destroy(&obj->dovi.lut);
+     pl_buf_destroy(gpu, &obj->peak.buf);
+     pl_buf_destroy(gpu, &obj->peak.readback);
+     memset(obj, 0, sizeof(*obj));
+@@ -1883,6 +1893,152 @@
      pl_free(tmp);
  }
  
@@ -74,21 +105,183 @@
 +    return true;
 +}
 +
++// Dolby Vision fast path, mode A (LUT): precompute an RGB 3D LUT that maps
++// tone-mapped linear source RGB to target RGB using libplacebo's gamut
++// mapping functions (run on the CPU, per channel sample in IPT/ICh space).
++struct dovi_lut_priv {
++    int size;
++    float max_norm;                 // linear max, normalized to SDR white
++    struct pl_gamut_map_params gamut;
++};
++
++static inline float dovi_pq_oetf(float x)
++{
++    x = powf(fmaxf(x, 0.0f), PQ_M1);
++    x = (PQ_C1 + PQ_C2 * x) / (1.0f + PQ_C3 * x);
++    return powf(x, PQ_M2);
++}
++
++static inline float dovi_pq_eotf(float x)
++{
++    x = powf(fminf(fmaxf(x, 0.0f), 1.0f), 1.0f / PQ_M2);
++    x = fmaxf(x - PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * x);
++    return powf(x, 1.0f / PQ_M1);
++}
++
++static void fill_dovi_lut(void *data, const struct sh_lut_params *params)
++{
++    const struct dovi_lut_priv *p = params->priv;
++    uint16_t *out = data;
++    const int N = p->size;
++    pl_matrix3x3 rgb2lms = pl_ipt_rgb2lms(&p->gamut.input_gamut);
++    pl_matrix3x3 lms2rgb = pl_ipt_lms2rgb(&p->gamut.output_gamut);
++    // gamut_mapping.c works in 10000-nit normalized linear RGB
++    const float max10k = p->max_norm * (PL_COLOR_SDR_WHITE / 10000.0f);
++    const float step = max10k / (N - 1);
++
++    for (int z = 0; z < N; z++) {
++        for (int y = 0; y < N; y++) {
++            for (int x = 0; x < N; x++) {
++                const float rgb[3] = { x * step, y * step, z * step };
++                float L = rgb2lms.m[0][0] * rgb[0] + rgb2lms.m[0][1] * rgb[1] + rgb2lms.m[0][2] * rgb[2];
++                float M = rgb2lms.m[1][0] * rgb[0] + rgb2lms.m[1][1] * rgb[1] + rgb2lms.m[1][2] * rgb[2];
++                float S = rgb2lms.m[2][0] * rgb[0] + rgb2lms.m[2][1] * rgb[1] + rgb2lms.m[2][2] * rgb[2];
++                const float Lp = dovi_pq_oetf(L);
++                const float Mp = dovi_pq_oetf(M);
++                const float Sp = dovi_pq_oetf(S);
++                const float I = 0.4000f * Lp + 0.4000f * Mp + 0.2000f * Sp;
++                const float P = 4.4550f * Lp - 4.8510f * Mp + 0.3960f * Sp;
++                const float T = 0.8056f * Lp + 0.3572f * Mp - 1.1628f * Sp;
++
++                float ich[3] = { I, sqrtf(P * P + T * T), atan2f(T, P) };
++                pl_gamut_map_sample(ich, &p->gamut);
++
++                const float iI = ich[0];
++                const float iC = ich[1], ih = ich[2];
++                const float iP = iC * cosf(ih);
++                const float iT = iC * sinf(ih);
++                const float oLp = iI + 0.0975689f * iP + 0.205226f * iT;
++                const float oMp = iI - 0.1138760f * iP + 0.133217f * iT;
++                const float oSp = iI + 0.0326151f * iP - 0.676887f * iT;
++                L = dovi_pq_eotf(oLp);
++                M = dovi_pq_eotf(oMp);
++                S = dovi_pq_eotf(oSp);
++                float dr = lms2rgb.m[0][0] * L + lms2rgb.m[0][1] * M + lms2rgb.m[0][2] * S;
++                float dg = lms2rgb.m[1][0] * L + lms2rgb.m[1][1] * M + lms2rgb.m[1][2] * S;
++                float db = lms2rgb.m[2][0] * L + lms2rgb.m[2][1] * M + lms2rgb.m[2][2] * S;
++                const float vals[3] = { dr / max10k, dg / max10k, db / max10k };
++                uint16_t *dst = &out[(((z * N) + y) * N + x) * 4];
++                for (int c = 0; c < 3; c++) {
++                    float v = PL_CLAMP(vals[c], 0.0f, 1.0f);
++                    dst[c] = (uint16_t) (v * 65535.0f + 0.5f);
++                }
++                dst[3] = 65535;
++            }
++        }
++    }
++}
++
  void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                              const struct pl_color_map_args *args)
  {
-@@ -2133,6 +2203,46 @@
+@@ -2133,6 +2289,160 @@
                           dt_exposure != 1.0f;
      bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
  
-+    // Dolby Vision fast path: the DV reshape already produced PQ-encoded RGB,
-+    // so the expensive generic route (IPT round trip + 3DLUT gamut mapping)
-+    // can be replaced by a single primaries matrix and a per-channel tone
-+    // curve. Kept opt-in via params->dovi_fast_path so HDR10/HLG/HDR10+/SDR
-+    // keep the exact previous rendering.
-+    if (params->dovi_fast_path && !params->inverse_tone_mapping &&
-+        (need_tone_map || need_gamut_map))
-+    {
++    // Dolby Vision fast path. Only engaged when the user has not requested a
++    // feature the fast path cannot reproduce; otherwise we fall back to the
++    // full generic pipeline (with a log line) instead of silently ignoring
++    // the option.
++    const enum pl_dovi_fast_gamut dovi_gmode = params->dovi_fast_gamut;
++    bool dovi_fast_ok = params->dovi_fast_path &&
++        !params->inverse_tone_mapping &&
++        (need_tone_map || need_gamut_map);
++    const char *dovi_fast_why = NULL;
++    if (dovi_fast_ok) {
++        if (params->show_clipping) {
++            dovi_fast_ok = false; dovi_fast_why = "show-clipping";
++        } else if (params->visualize_lut) {
++            dovi_fast_ok = false; dovi_fast_why = "tone-mapping-visualize";
++        } else if (params->contrast_recovery > 0.0f) {
++            dovi_fast_ok = false; dovi_fast_why = "hdr-contrast-recovery";
++        } else if (params->film_strength != pl_color_map_default_params.film_strength) {
++            dovi_fast_ok = false; dovi_fast_why = "hdr-film-strength";
++        } else if (params->mastering_clip != pl_color_map_default_params.mastering_clip) {
++            dovi_fast_ok = false; dovi_fast_why = "hdr-mastering-clip";
++        } else if (params->mastering_clip > 0.0f && src.hdr.max_luma > 0.0f &&
++                   src.hdr.max_luma < 9999.0f && obj && obj->peak.max_y_pq > 0.0f) {
++            dovi_fast_ok = false; dovi_fast_why = "hdr-mastering-clip active";
++        } else if (dovi_gmode != PL_DOVI_FAST_GAMUT_LUT &&
++                   gamut.function != &pl_gamut_map_perceptual &&
++                   gamut.function != &pl_gamut_map_clip) {
++            dovi_fast_ok = false; dovi_fast_why = "gamut-mapping-mode";
++        }
++        if (!dovi_fast_ok) {
++            PL_INFO(sh, "Dolby Vision fast path disabled (%s): "
++                    "using full pipeline", dovi_fast_why);
++        }
++    }
++
++    if (dovi_fast_ok) {
++        // Mode A: tone map in source PQ RGB, then map source -> target with a
++        // precomputed RGB 3D LUT (primaries conversion + libplacebo gamut
++        // mapping in IPT/ICh, baked on the CPU).
++        const bool use_lut = dovi_gmode == PL_DOVI_FAST_GAMUT_LUT &&
++                             need_tone_map && obj && gamut_fmt;
++        if (use_lut) {
++            if (args->prelinearized)
++                pl_shader_delinearize(sh, &src);
++            if (!sh_emit_tone_map_curve(sh, &tone, obj, can_fast))
++                return;
++            obj->tone.exposure = dt_exposure;
++            GLSL("color.rgb = vec3(tone_map(clamp(color.rgb.r, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.g, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.b, 0.0, 1.0)));  \n");
++            pl_shader_linearize(sh, &src);
++            const float max_out_norm =
++                pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, tone.output_max);
++            if (max_out_norm > 1e-6f) {
++                const int N = 25;
++                struct dovi_lut_priv priv = {
++                    .size = N,
++                    .max_norm = max_out_norm,
++                    .gamut = gamut,
++                };
++                bool update = !obj->dovi.lut || obj->dovi.size != N ||
++                    obj->dovi.max_norm != max_out_norm ||
++                    !pl_gamut_map_params_equal(&gamut, &obj->dovi.params);
++                ident_t lut = sh_lut(sh, sh_lut_params(
++                    .object     = &obj->dovi.lut,
++                    .var_type   = PL_VAR_FLOAT,
++                    .lut_type   = SH_LUT_TEXTURE,
++                    .method     = SH_LUT_LINEAR,
++                    .fmt        = gamut_fmt,
++                    .width      = N,
++                    .height     = N,
++                    .depth      = N,
++                    .comps      = 4,
++                    .update     = update,
++                    .fill       = fill_dovi_lut,
++                    .priv       = &priv,
++                ));
++                if (lut) {
++                    if (update) {
++                        obj->dovi.params = gamut;
++                        obj->dovi.max_norm = max_out_norm;
++                        obj->dovi.size = N;
++                    }
++                    sh_describe(sh, "gamut map (dovi fast 3D LUT)");
++                    GLSL("color.rgb = "$"(clamp(color.rgb / "$", 0.0, 1.0)).rgb * "$"; \n",
++                         lut, SH_FLOAT_DYN(max_out_norm), SH_FLOAT_DYN(max_out_norm));
++                }
++            }
++            GLSL("color.rgb *= "$"; \n", SH_FLOAT_DYN(dt_exposure));
++            goto done;
++        }
++
++        // Basic / soft gamut path: single primaries matrix + per-channel PQ
++        // tone map. `dt_exposure` is applied in linear light before `done`,
++        // matching the full path's tm_e factor.
 +        if (!args->prelinearized)
 +            pl_shader_linearize(sh, &src);
 +
@@ -105,6 +298,33 @@
 +                return;
 +            if (obj)
 +                obj->tone.exposure = dt_exposure;
++            if (dovi_gmode == PL_DOVI_FAST_GAMUT_SOFT) {
++                // Mode C: analytic hue-preserving soft gamut compression in
++                // linear RGB (compress chroma toward luma so every channel
++                // lands inside [0, max_lin] instead of hard-clipping).
++                const float max_lin = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, 1.0f);
++                pl_matrix3x3 rgb2xyz = pl_get_rgb2xyz_matrix(
++                    pl_raw_primaries_get(dst.primaries));
++                const float ly = rgb2xyz.m[1][0];
++                const float lg = rgb2xyz.m[1][1];
++                const float lb = rgb2xyz.m[1][2];
++                sh_describe(sh, "gamut map (dovi fast soft)");
++                GLSL("{\n"
++                     "    float gY = dot(color.rgb, vec3("$","$","$"));\n"
++                     "    float gMax = max(color.r, max(color.g, color.b));\n"
++                     "    float gMin = min(color.r, min(color.g, color.b));\n"
++                     "    float gK = 1.0;\n"
++                     "    if (gMax > "$")\n"
++                     "        gK = min(gK, ("$" - gY) / max(gMax - gY, 1e-6));\n"
++                     "    if (gMin < 0.0)\n"
++                     "        gK = min(gK, gY / max(gY - gMin, 1e-6));\n"
++                     "    gK = clamp(gK, 0.0, 1.0);\n"
++                     "    color.rgb = vec3(gY) + (color.rgb - vec3(gY)) * gK;\n"
++                     "    color.rgb = clamp(color.rgb, 0.0, "$");\n"
++                     "}\n",
++                     SH_FLOAT(ly), SH_FLOAT(lg), SH_FLOAT(lb),
++                     SH_FLOAT(max_lin), SH_FLOAT(max_lin), SH_FLOAT(max_lin));
++            }
 +            // The curve expects PQ-encoded input. Apply it per-channel on the
 +            // RGB signal (no IPT), then decode back to linear light.
 +            pl_shader_delinearize(sh, &src);
@@ -118,13 +338,14 @@
 +            GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
 +        }
 +
++        GLSL("color.rgb *= "$"; \n", SH_FLOAT_DYN(dt_exposure));
 +        goto done;
 +    }
 +
      if (!args->prelinearized)
          pl_shader_linearize(sh, &src);
  
-@@ -2219,67 +2329,10 @@
+@@ -2219,67 +2529,10 @@
      }
  
      if (need_tone_map) {
@@ -197,18 +418,38 @@
          // curve is evaluated per cone channel, and the resulting cone
 --- a/src/include/libplacebo/shaders/colorspace.h
 +++ b/src/include/libplacebo/shaders/colorspace.h
-@@ -309,6 +309,15 @@
+@@ -271,6 +271,17 @@
+     PL_GAMUT_MODE_COUNT,
+ };
+ 
++// Gamut handling for the Dolby Vision fast path (pl_color_map_params).
++enum pl_dovi_fast_gamut {
++    // Matrix + hard clamp (cheapest, matches the initial fast path).
++    PL_DOVI_FAST_GAMUT_OFF = 0,
++    // Analytic hue-preserving soft chroma compression in linear RGB.
++    PL_DOVI_FAST_GAMUT_SOFT,
++    // Precomputed RGB 3D LUT (25^3) generated on the CPU with libplacebo's
++    // gamut mapping functions (honours params->gamut_mapping).
++    PL_DOVI_FAST_GAMUT_LUT,
++};
++
+ struct pl_color_map_params {
+     // --- Gamut mapping options
+ 
+@@ -309,6 +320,17 @@
      // signal. libplacebo is not liable for any HDR-induced eye damage.
      bool inverse_tone_mapping;
  
 +    // Experimental Dolby Vision fast path. When set and a tone map is needed,
 +    // the DV signal is tone mapped per-channel in PQ-encoded RGB instead of
 +    // being converted to IPT (which costs a linearize + two 3x3 matrices +
-+    // four vec3 `pow` round trips), and the gamut 3DLUT is replaced by a
-+    // single src->dst primaries matrix + clamp. Only meaningful for
++    // four vec3 `pow` round trips). Only meaningful for
 +    // PL_COLOR_SYSTEM_DOLBYVISION frames; callers should keep it disabled for
 +    // every other colour system so HDR10/HLG/HDR10+/SDR are untouched.
 +    bool dovi_fast_path;
++
++    // Gamut handling used by the Dolby Vision fast path.
++    enum pl_dovi_fast_gamut dovi_fast_gamut;
 +
      // Data source to use when tone-mapping. Setting this to a specific
      // value allows overriding the default metadata preference logic.
