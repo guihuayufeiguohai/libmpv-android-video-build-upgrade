@@ -1,0 +1,215 @@
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1883,6 +1883,76 @@
+     pl_free(tmp);
+ }
+ 
++// Emit the tone-mapping curve macro (`tone_map(x)`) for a PQ-encoded signal.
++// Extracted so the regular IPT path and the Dolby Vision fast path share the
++// exact same curve/LUT, keeping the fast path a pure pipeline shortcut.
++static bool sh_emit_tone_map_curve(pl_shader sh,
++                                   struct pl_tone_map_params *tone,
++                                   struct sh_color_map_obj *obj, bool can_fast)
++{
++    const struct pl_tone_map_function *fun = tone->function;
++    sh_describef(sh, "%s tone map (%.0f -> %.0f)", fun->name,
++                 pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone->input_max),
++                 pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone->output_max));
++
++    if (fun == &pl_tone_map_clip && can_fast) {
++
++        GLSL("#define tone_map(x) clamp((x), "$", "$") \n",
++             SH_FLOAT(tone->input_min),
++             SH_FLOAT_DYN(tone->input_max));
++
++    } else if (fun == &pl_tone_map_linear && can_fast) {
++
++        const float gain = tone->constants.exposure;
++        const float scale = tone->input_max - tone->input_min;
++
++        ident_t linfun = sh_fresh(sh, "linear_pq");
++        GLSLH("float "$"(float x) {                         \n"
++             // Stretch the input range (while clipping)
++             "    x = "$" * x + "$";                        \n"
++             "    x = clamp(x, 0.0, 1.0);                   \n"
++             "    x = "$" * x + "$";                        \n"
++             "    return x;                                 \n"
++             "}                                             \n",
++             linfun,
++             SH_FLOAT_DYN(gain / scale),
++             SH_FLOAT_DYN(-gain / scale * tone->input_min),
++             SH_FLOAT_DYN(tone->output_max - tone->output_min),
++             SH_FLOAT_DYN(tone->output_min));
++
++        GLSL("#define tone_map(x) ("$"(x)) \n", linfun);
++
++    } else {
++
++        pl_assert(obj);
++        ident_t lut = sh_lut(sh, sh_lut_params(
++            .object     = &obj->tone.lut,
++            .var_type   = PL_VAR_FLOAT,
++            .lut_type   = SH_LUT_AUTO,
++            .method     = SH_LUT_LINEAR,
++            .width      = tone->lut_size,
++            .comps      = 1,
++            .update     = !pl_tone_map_params_equal(tone, &obj->tone.params),
++            .dynamic    = tone->input_avg > 0, // dynamic metadata
++            .fill       = fill_tone_lut,
++            .priv       = tone,
++        ));
++        obj->tone.params = *tone;
++        if (!lut) {
++            SH_FAIL(sh, "Failed generating tone-mapping LUT!");
++            return false;
++        }
++
++        const float lut_range = tone->input_max - tone->input_min;
++        GLSL("#define tone_map(x) ("$"("$" * (x) + "$")) \n",
++             lut, SH_FLOAT_DYN(1.0f / lut_range),
++             SH_FLOAT_DYN(-tone->input_min / lut_range));
++
++    }
++
++    return true;
++}
++
+ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
+                             const struct pl_color_map_args *args)
+ {
+@@ -2133,6 +2203,46 @@
+                          dt_exposure != 1.0f;
+     bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
+ 
++    // Dolby Vision fast path: the DV reshape already produced PQ-encoded RGB,
++    // so the expensive generic route (IPT round trip + 3DLUT gamut mapping)
++    // can be replaced by a single primaries matrix and a per-channel tone
++    // curve. Kept opt-in via params->dovi_fast_path so HDR10/HLG/HDR10+/SDR
++    // keep the exact previous rendering.
++    if (params->dovi_fast_path && !params->inverse_tone_mapping &&
++        (need_tone_map || need_gamut_map))
++    {
++        if (!args->prelinearized)
++            pl_shader_linearize(sh, &src);
++
++        if (src.primaries != dst.primaries) {
++            sh_describe(sh, "colorspace conversion (dovi fast)");
++            pl_matrix3x3 m = pl_ipt_lms2rgb(pl_raw_primaries_get(dst.primaries));
++            pl_matrix3x3 rgb2 = pl_ipt_rgb2lms(pl_raw_primaries_get(src.primaries));
++            pl_matrix3x3_mul(&m, &rgb2);
++            GLSL("color.rgb = "$" * color.rgb; \n", SH_MAT3(m));
++        }
++
++        if (need_tone_map) {
++            if (!sh_emit_tone_map_curve(sh, &tone, obj, can_fast))
++                return;
++            if (obj)
++                obj->tone.exposure = dt_exposure;
++            // The curve expects PQ-encoded input. Apply it per-channel on the
++            // RGB signal (no IPT), then decode back to linear light.
++            pl_shader_delinearize(sh, &src);
++            GLSL("color.rgb = vec3(tone_map(clamp(color.rgb.r, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.g, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.b, 0.0, 1.0)));  \n");
++            pl_shader_linearize(sh, &src);
++        } else {
++            // No tone map (source fits the target): the matrix above already
++            // converted primaries, so plain clipping is the gamut map.
++            GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
++        }
++
++        goto done;
++    }
++
+     if (!args->prelinearized)
+         pl_shader_linearize(sh, &src);
+ 
+@@ -2219,67 +2329,10 @@
+     }
+ 
+     if (need_tone_map) {
+-        const struct pl_tone_map_function *fun = tone.function;
+-        sh_describef(sh, "%s tone map (%.0f -> %.0f)", fun->name,
+-                     pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.input_max),
+-                     pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_max));
+-
+-        if (fun == &pl_tone_map_clip && can_fast) {
+-
+-            GLSL("#define tone_map(x) clamp((x), "$", "$") \n",
+-                 SH_FLOAT(tone.input_min),
+-                 SH_FLOAT_DYN(tone.input_max));
+-
+-        } else if (fun == &pl_tone_map_linear && can_fast) {
+-
+-            const float gain = tone.constants.exposure;
+-            const float scale = tone.input_max - tone.input_min;
+-
+-            ident_t linfun = sh_fresh(sh, "linear_pq");
+-            GLSLH("float "$"(float x) {                         \n"
+-                 // Stretch the input range (while clipping)
+-                 "    x = "$" * x + "$";                        \n"
+-                 "    x = clamp(x, 0.0, 1.0);                   \n"
+-                 "    x = "$" * x + "$";                        \n"
+-                 "    return x;                                 \n"
+-                 "}                                             \n",
+-                 linfun,
+-                 SH_FLOAT_DYN(gain / scale),
+-                 SH_FLOAT_DYN(-gain / scale * tone.input_min),
+-                 SH_FLOAT_DYN(tone.output_max - tone.output_min),
+-                 SH_FLOAT_DYN(tone.output_min));
+-
+-            GLSL("#define tone_map(x) ("$"(x)) \n", linfun);
+-
+-        } else {
+-
+-            pl_assert(obj);
+-            ident_t lut = sh_lut(sh, sh_lut_params(
+-                .object     = &obj->tone.lut,
+-                .var_type   = PL_VAR_FLOAT,
+-                .lut_type   = SH_LUT_AUTO,
+-                .method     = SH_LUT_LINEAR,
+-                .width      = tone.lut_size,
+-                .comps      = 1,
+-                .update     = !pl_tone_map_params_equal(&tone, &obj->tone.params),
+-                .dynamic    = tone.input_avg > 0, // dynamic metadata
+-                .fill       = fill_tone_lut,
+-                .priv       = &tone,
+-            ));
+-            obj->tone.params = tone;
++        if (!sh_emit_tone_map_curve(sh, &tone, obj, can_fast))
++            return;
++        if (obj)
+             obj->tone.exposure = dt_exposure;
+-            if (!lut) {
+-                SH_FAIL(sh, "Failed generating tone-mapping LUT!");
+-                return;
+-            }
+-
+-            const float lut_range = tone.input_max - tone.input_min;
+-            GLSL("#define tone_map(x) ("$"("$" * (x) + "$")) \n",
+-                 lut, SH_FLOAT_DYN(1.0f / lut_range),
+-                 SH_FLOAT_DYN(-tone.input_min / lut_range));
+-
+-        }
+-
+         bool need_recovery = tone.input_max >= tone.output_max;
+         // Tone application in the cone (LMS) stage of the IPT model. The
+         // curve is evaluated per cone channel, and the resulting cone
+--- a/src/include/libplacebo/shaders/colorspace.h
++++ b/src/include/libplacebo/shaders/colorspace.h
+@@ -309,6 +309,15 @@
+     // signal. libplacebo is not liable for any HDR-induced eye damage.
+     bool inverse_tone_mapping;
+ 
++    // Experimental Dolby Vision fast path. When set and a tone map is needed,
++    // the DV signal is tone mapped per-channel in PQ-encoded RGB instead of
++    // being converted to IPT (which costs a linearize + two 3x3 matrices +
++    // four vec3 `pow` round trips), and the gamut 3DLUT is replaced by a
++    // single src->dst primaries matrix + clamp. Only meaningful for
++    // PL_COLOR_SYSTEM_DOLBYVISION frames; callers should keep it disabled for
++    // every other colour system so HDR10/HLG/HDR10+/SDR are untouched.
++    bool dovi_fast_path;
++
+     // Data source to use when tone-mapping. Setting this to a specific
+     // value allows overriding the default metadata preference logic.
+     enum pl_hdr_metadata_type metadata;
