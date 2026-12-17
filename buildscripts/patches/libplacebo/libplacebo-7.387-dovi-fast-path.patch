@@ -31,7 +31,7 @@
      pl_buf_destroy(gpu, &obj->peak.buf);
      pl_buf_destroy(gpu, &obj->peak.readback);
      memset(obj, 0, sizeof(*obj));
-@@ -1883,6 +1893,152 @@
+@@ -1883,6 +1893,151 @@
      pl_free(tmp);
  }
  
@@ -153,13 +153,12 @@
 +                const float P = 4.4550f * Lp - 4.8510f * Mp + 0.3960f * Sp;
 +                const float T = 0.8056f * Lp + 0.3572f * Mp - 1.1628f * Sp;
 +
-+                float ich[3] = { I, sqrtf(P * P + T * T), atan2f(T, P) };
-+                pl_gamut_map_sample(ich, &p->gamut);
++                // pl_gamut_map_sample() operates on IPT (I, P, T), not ICh.
++                float ipt[3] = { I, P, T };
++                pl_gamut_map_sample(ipt, &p->gamut);
 +
-+                const float iI = ich[0];
-+                const float iC = ich[1], ih = ich[2];
-+                const float iP = iC * cosf(ih);
-+                const float iT = iC * sinf(ih);
++                const float iI = ipt[0];
++                const float iP = ipt[1], iT = ipt[2];
 +                const float oLp = iI + 0.0975689f * iP + 0.205226f * iT;
 +                const float oMp = iI - 0.1138760f * iP + 0.133217f * iT;
 +                const float oSp = iI + 0.0326151f * iP - 0.676887f * iT;
@@ -184,7 +183,7 @@
  void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                              const struct pl_color_map_args *args)
  {
-@@ -2133,6 +2289,160 @@
+@@ -2133,6 +2288,160 @@
                           dt_exposure != 1.0f;
      bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
  
@@ -345,7 +344,7 @@
      if (!args->prelinearized)
          pl_shader_linearize(sh, &src);
  
-@@ -2219,67 +2529,10 @@
+@@ -2219,67 +2528,10 @@
      }
  
      if (need_tone_map) {
