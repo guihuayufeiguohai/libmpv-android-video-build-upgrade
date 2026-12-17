@@ -50,6 +50,14 @@ if [ ! -f .android_ready ]; then
 	# Profile 5 keeps the L1 reference.
 	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-dovi-p8-static-tonemap.patch
 
+	# Dolby Vision fast path (opt-in via --dovi-fast-path): tone map DV
+	# per-channel in PQ RGB instead of doing the IPT round trip, and replace
+	# the gamut 3DLUT with a single primaries matrix. The shader branch is
+	# gated on pl_color_map_params.dovi_fast_path, which mpv only sets for
+	# PL_COLOR_SYSTEM_DOLBYVISION frames, so HDR10/HLG/HDR10+/SDR are
+	# byte-for-byte unaffected.
+	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-dovi-fast-path.patch
+
 	touch .android_ready
 fi
 

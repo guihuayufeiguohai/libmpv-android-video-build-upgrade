@@ -1,0 +1,43 @@
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -146,6 +146,8 @@
+     int target_contrast;
+     char *target_gamut;
+     struct gl_tone_map_opts tone_map;
++    // Experimental Dolby Vision fast path (see pl_color_map_params).
++    bool dovi_fast_path;
+     bool correct_downscaling;
+     bool linear_downscaling;
+     bool linear_upscaling;
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -475,6 +475,7 @@
+         {"tone-mapping-max-boost", OPT_FLOAT(tone_map.max_boost),
+             M_RANGE(1.0, 10.0)},
+         {"tone-mapping-visualize", OPT_BOOL(tone_map.visualize)},
++        {"dovi-fast-path", OPT_BOOL(dovi_fast_path)},
+         {"gamut-mapping-mode", OPT_CHOICE(tone_map.gamut_mode,
+             {"auto",        GAMUT_AUTO},
+             {"clip",        GAMUT_CLIP},
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -1366,6 +1366,11 @@
+ 
+     struct pl_render_params params = pars->params;
+     const struct gl_video_opts *opts = p->opts_cache->opts;
++    // The fast path is only valid for Dolby Vision frames; every other
++    // colour system keeps the generic libplacebo pipeline untouched.
++    params.color_map_params.dovi_fast_path = opts->dovi_fast_path &&
++        frame->current &&
++        frame->current->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
+     bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
+     bool cache_frame = will_redraw || frame->still || p->paused;
+     bool can_interpolate = opts->interpolation && frame->display_synced &&
+@@ -2966,6 +2971,7 @@
+     pars->color_map_params.gamut_mapping = gamut_modes[opts->tone_map.gamut_mode];
+     pars->color_map_params.mastering_clip = opts->tone_map.mastering_clip;
+     pars->color_map_params.film_strength = opts->tone_map.film_strength;
++    pars->color_map_params.dovi_fast_path = opts->dovi_fast_path;
+ 
+     pars->params.dither_params = NULL;
+     pars->params.error_diffusion = NULL;
