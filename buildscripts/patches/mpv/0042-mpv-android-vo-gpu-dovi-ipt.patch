@@ -1,29 +1,22 @@
 diff --git a/video/csputils.c b/video/csputils.c
-index 695f23f..3bfb33e 100644
+index 695f23f..24c4fb4 100644
 --- a/video/csputils.c
 +++ b/video/csputils.c
-@@ -310,10 +310,19 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
-     enum pl_color_system colorspace = params->repr.sys;
+@@ -311,9 +311,11 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
      if (colorspace <= PL_COLOR_SYSTEM_UNKNOWN || colorspace >= PL_COLOR_SYSTEM_COUNT)
          colorspace = PL_COLOR_SYSTEM_BT_601;
-+    // Dolby Vision Profile 5 (IPT-PQ-C2): IPT -> L'M'S' before the PQ EOTF,
-+    // then LMS -> linear RGB after linearization (applied in pass_color_map).
-+    // Profile 8 keeps the standard BT.2020 YCbCr matrix because its base layer
-+    // is HDR10-compatible YCbCr. Detection uses the RPU profile/full-range
-+    // flags exposed by libplacebo's pl_map_dovi_metadata().
-+    bool dovi_ipt = colorspace == PL_COLOR_SYSTEM_DOLBYVISION &&
-+                    params->repr.dovi &&
-+                    params->repr.dovi->profile == 0 &&
-+                    params->repr.dovi->full_range;
      // Not supported. TODO: replace with pl_color_repr_decode
++    // (Dolby Vision Profile 5 is handled explicitly below; Profile 8 never
++    // reaches this function as DOLBYVISION because the legacy vo_gpu restores
++    // its original BT.2020 YCbCr tags.)
      if (colorspace == PL_COLOR_SYSTEM_BT_2100_PQ ||
-         colorspace == PL_COLOR_SYSTEM_BT_2100_HLG ||
+-        colorspace == PL_COLOR_SYSTEM_BT_2100_HLG ||
 -        colorspace == PL_COLOR_SYSTEM_DOLBYVISION) {
-+        (colorspace == PL_COLOR_SYSTEM_DOLBYVISION && !dovi_ipt)) {
++        colorspace == PL_COLOR_SYSTEM_BT_2100_HLG) {
          colorspace = PL_COLOR_SYSTEM_BT_2020_NC;
      }
      enum pl_color_levels levels_in = params->repr.levels;
-@@ -356,6 +365,19 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
+@@ -356,6 +358,19 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
          };
          break;
      }
@@ -44,18 +37,37 @@ index 695f23f..3bfb33e 100644
          MP_ASSERT_UNREACHABLE();
      };
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index 0c0eb5b..272dfa8 100644
+index 0c0eb5b..6782d3f 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
-@@ -2942,7 +2942,12 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
+@@ -1012,7 +1012,20 @@ static void init_video(struct gl_video *p)
+     }
+     p->color_swizzle[4] = '\0';
+ 
+-    mp_image_params_restore_dovi_mapping(&p->image_params);
++    // Dolby Vision Profile 5 (IPT-PQ-C2): keep the mapped DOLBYVISION colour
++    // system so the legacy single-pass pipeline can decode IPT -> L'M'S' ->
++    // linear RGB below. Other DV profiles (P8 = HDR10 base layer) restore the
++    // original YCbCr tags and stay on the standard HDR10 path.
++    if (p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++        p->image_params.repr.dovi &&
++        p->image_params.repr.dovi->profile == 0 &&
++        p->image_params.repr.dovi->full_range) {
++        p->image_params.color.primaries = PL_COLOR_PRIM_BT_2020;
++        p->image_params.color.transfer = PL_COLOR_TRC_PQ;
++        p->image_params.repr.levels = PL_COLOR_LEVELS_FULL;
++    } else {
++        mp_image_params_restore_dovi_mapping(&p->image_params);
++    }
+     mp_image_params_guess_csp(&p->image_params);
+ 
+     av_lfg_init(&p->lfg, 1);
+@@ -2942,7 +2955,9 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
      }
  
      // Adapt from src to dst as necessary
 -    pass_color_map(p->sc, p->use_linear && !osd, &src, &dst, src_light, dst_light, &tone_map);
-+    bool dovi_ipt = p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
-+                    p->image_params.repr.dovi &&
-+                    p->image_params.repr.dovi->profile == 0 &&
-+                    p->image_params.repr.dovi->full_range;
++    bool dovi_ipt = p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
 +    pass_color_map(p->sc, p->use_linear && !osd, &src, &dst, src_light, dst_light,
 +                   &tone_map, dovi_ipt);
  
