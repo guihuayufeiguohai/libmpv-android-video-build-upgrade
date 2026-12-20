@@ -39,7 +39,7 @@ index e3f28bb..74c4743 100644
      // value allows overriding the default metadata preference logic.
      enum pl_hdr_metadata_type metadata;
 diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
-index 6a4b0b2..20112b6 100644
+index 6a4b0b2..3afa521 100644
 --- a/src/shaders/colorspace.c
 +++ b/src/shaders/colorspace.c
 @@ -22,6 +22,7 @@
@@ -225,7 +225,7 @@ index 6a4b0b2..20112b6 100644
  void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                              const struct pl_color_map_args *args)
  {
-@@ -2133,6 +2288,167 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2133,6 +2288,165 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                           dt_exposure != 1.0f;
      bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
  
@@ -327,11 +327,26 @@ index 6a4b0b2..20112b6 100644
 +            goto done;
 +        }
 +
-+        // Basic / soft gamut path: single primaries matrix + per-channel PQ
-+        // tone map. `dt_exposure` is applied in linear light before `done`,
-+        // matching the full path's tm_e factor.
-+        if (!args->prelinearized)
-+            pl_shader_linearize(sh, &src);
++        // Basic / soft gamut path: per-channel PQ tone map, then a single
++        // primaries matrix. The tone map runs directly on the PQ-encoded
++        // source RGB (the domain its LUT/curve expects), so only ONE
++        // linearize + output encode is needed per pixel instead of a
++        // linearize -> delinearize -> linearize round trip. This is the same
++        // ordering as mode A and matters a lot on low-end GPUs (Mali-G31).
++        if (args->prelinearized)
++            pl_shader_delinearize(sh, &src);
++
++        if (need_tone_map) {
++            if (!sh_emit_tone_map_curve(sh, &tone, obj, can_fast))
++                return;
++            if (obj)
++                obj->tone.exposure = dt_exposure;
++            GLSL("color.rgb = vec3(tone_map(clamp(color.rgb.r, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.g, 0.0, 1.0)),   \n"
++                 "                 tone_map(clamp(color.rgb.b, 0.0, 1.0)));  \n");
++        }
++
++        pl_shader_linearize(sh, &src);
 +
 +        if (src.primaries != dst.primaries) {
 +            sh_describe(sh, "colorspace conversion (dovi fast)");
@@ -341,49 +356,32 @@ index 6a4b0b2..20112b6 100644
 +            GLSL("color.rgb = "$" * color.rgb; \n", SH_MAT3(m));
 +        }
 +
-+        if (need_tone_map) {
-+            if (!sh_emit_tone_map_curve(sh, &tone, obj, can_fast))
-+                return;
-+            if (obj)
-+                obj->tone.exposure = dt_exposure;
-+            if (dovi_gmode == PL_DOVI_FAST_GAMUT_SOFT) {
-+                // Mode C: analytic hue-preserving soft gamut compression in
-+                // linear RGB (compress chroma toward luma so every channel
-+                // lands inside [0, max_lin] instead of hard-clipping).
-+                const float max_lin = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, 1.0f);
-+                pl_matrix3x3 rgb2xyz = pl_get_rgb2xyz_matrix(
-+                    pl_raw_primaries_get(dst.primaries));
-+                const float ly = rgb2xyz.m[1][0];
-+                const float lg = rgb2xyz.m[1][1];
-+                const float lb = rgb2xyz.m[1][2];
-+                sh_describe(sh, "gamut map (dovi fast soft)");
-+                GLSL("{\n"
-+                     "    float gY = dot(color.rgb, vec3("$","$","$"));\n"
-+                     "    float gMax = max(color.r, max(color.g, color.b));\n"
-+                     "    float gMin = min(color.r, min(color.g, color.b));\n"
-+                     "    float gK = 1.0;\n"
-+                     "    if (gMax > "$")\n"
-+                     "        gK = min(gK, ("$" - gY) / max(gMax - gY, 1e-6));\n"
-+                     "    if (gMin < 0.0)\n"
-+                     "        gK = min(gK, gY / max(gY - gMin, 1e-6));\n"
-+                     "    gK = clamp(gK, 0.0, 1.0);\n"
-+                     "    color.rgb = vec3(gY) + (color.rgb - vec3(gY)) * gK;\n"
-+                     "    color.rgb = clamp(color.rgb, 0.0, "$");\n"
-+                     "}\n",
-+                     SH_FLOAT(ly), SH_FLOAT(lg), SH_FLOAT(lb),
-+                     SH_FLOAT(max_lin), SH_FLOAT(max_lin), SH_FLOAT(max_lin));
-+            }
-+            // The curve expects PQ-encoded input. Apply it per-channel on the
-+            // RGB signal (no IPT), then decode back to linear light.
-+            pl_shader_delinearize(sh, &src);
-+            GLSL("color.rgb = vec3(tone_map(clamp(color.rgb.r, 0.0, 1.0)),   \n"
-+                 "                 tone_map(clamp(color.rgb.g, 0.0, 1.0)),   \n"
-+                 "                 tone_map(clamp(color.rgb.b, 0.0, 1.0)));  \n");
-+            pl_shader_linearize(sh, &src);
-+        } else {
-+            // No tone map (source fits the target): the matrix above already
-+            // converted primaries, so plain clipping is the gamut map.
-+            GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
++        if (need_tone_map && dovi_gmode == PL_DOVI_FAST_GAMUT_SOFT) {
++            // Mode C: analytic hue-preserving soft gamut compression in
++            // linear RGB (compress chroma toward luma so every channel
++            // lands inside [0, max_lin] instead of hard-clipping).
++            const float max_lin = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, 1.0f);
++            pl_matrix3x3 rgb2xyz = pl_get_rgb2xyz_matrix(
++                pl_raw_primaries_get(dst.primaries));
++            const float ly = rgb2xyz.m[1][0];
++            const float lg = rgb2xyz.m[1][1];
++            const float lb = rgb2xyz.m[1][2];
++            sh_describe(sh, "gamut map (dovi fast soft)");
++            GLSL("{\n"
++                 "    float gY = dot(color.rgb, vec3("$","$","$"));\n"
++                 "    float gMax = max(color.r, max(color.g, color.b));\n"
++                 "    float gMin = min(color.r, min(color.g, color.b));\n"
++                 "    float gK = 1.0;\n"
++                 "    if (gMax > "$")\n"
++                 "        gK = min(gK, ("$" - gY) / max(gMax - gY, 1e-6));\n"
++                 "    if (gMin < 0.0)\n"
++                 "        gK = min(gK, gY / max(gY - gMin, 1e-6));\n"
++                 "    gK = clamp(gK, 0.0, 1.0);\n"
++                 "    color.rgb = vec3(gY) + (color.rgb - vec3(gY)) * gK;\n"
++                 "    color.rgb = clamp(color.rgb, 0.0, "$");\n"
++                 "}\n",
++                 SH_FLOAT(ly), SH_FLOAT(lg), SH_FLOAT(lb),
++                 SH_FLOAT(max_lin), SH_FLOAT(max_lin), SH_FLOAT(max_lin));
 +        }
 +
 +        GLSL("color.rgb *= "$"; \n", SH_FLOAT_DYN(dt_exposure));
@@ -393,7 +391,7 @@ index 6a4b0b2..20112b6 100644
      if (!args->prelinearized)
          pl_shader_linearize(sh, &src);
  
-@@ -2219,67 +2535,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2219,67 +2533,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
      }
  
      if (need_tone_map) {
