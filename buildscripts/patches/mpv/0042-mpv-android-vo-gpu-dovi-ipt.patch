@@ -37,7 +37,7 @@ index 695f23f..24c4fb4 100644
          MP_ASSERT_UNREACHABLE();
      };
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index 0c0eb5b..6782d3f 100644
+index 0c0eb5b..2fec2ff 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
 @@ -1012,7 +1012,20 @@ static void init_video(struct gl_video *p)
@@ -62,7 +62,19 @@ index 0c0eb5b..6782d3f 100644
      mp_image_params_guess_csp(&p->image_params);
  
      av_lfg_init(&p->lfg, 1);
-@@ -2942,7 +2955,9 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
+@@ -2576,6 +2589,11 @@ static void pass_convert_yuv(struct gl_video *p)
+     // We always explicitly normalize the range in pass_read_video
+     cparams.input_bits = cparams.texture_bits = 0;
+ 
++    // Dolby Vision Profile 5: undo the per-frame polynomial reshaping before
++    // the IPT -> L'M'S' colour matrix.
++    if (cparams.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && cparams.repr.dovi)
++        pass_dovi_reshape(p->sc, cparams.repr.dovi);
++
+     // Conversion to RGB. For RGB itself, this still applies e.g. brightness
+     // and contrast controls, or expansion of e.g. LSB-packed 10 bit data.
+     struct pl_transform3x3 m = {0};
+@@ -2942,7 +2960,9 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
      }
  
      // Adapt from src to dst as necessary
@@ -73,11 +85,107 @@ index 0c0eb5b..6782d3f 100644
  
      if (!osd) {
          struct mp_csp_params cparams = MP_CSP_PARAMS_DEFAULTS;
+@@ -3223,6 +3243,12 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
+     if (!pass_upload_image(p, mpi, id))
+         return false;
+ 
++    // Dolby Vision reshaping/colour metadata is per-frame; keep the current
++    // frame's metadata visible to the shader generators below.
++    if (p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++        mpi->params.repr.dovi)
++        p->image_params.repr.dovi = mpi->params.repr.dovi;
++
+     if (p->image_params.rotate % 180 == 90)
+         MPSWAP(int, p->texture_w, p->texture_h);
+ 
 diff --git a/video/out/gpu/video_shaders.c b/video/out/gpu/video_shaders.c
-index b96bb97..6986b8e 100644
+index b96bb97..5976129 100644
 --- a/video/out/gpu/video_shaders.c
 +++ b/video/out/gpu/video_shaders.c
-@@ -845,7 +845,7 @@ static void pass_tone_map(struct gl_shader_cache *sc,
+@@ -842,10 +842,90 @@ static void pass_tone_map(struct gl_shader_cache *sc,
+ // will detect the peak instead of relying on metadata. Note that this requires
+ // the caller to have already bound the appropriate SSBO and set up the compute
+ // shader metadata
++// Dolby Vision Profile 5 (IPT-PQ-C2) reshaping.
++//
++// The coded I/P/T samples are a per-frame polynomial reshaping of the IPT
++// signal; libplacebo applies these curves before its colour conversion. The
++// legacy vo_gpu pipeline needs the same step or P5 colours come out wrong
++// (cyan/dark). Old vo_gpu only has scalar/vec2/vec3 uniforms, so always emit
++// the same fixed 8-interval branchless tree and feed the per-frame curve
++// through uniforms: the shader text stays identical across frames and only
++// uniform values are updated (no per-frame recompilation).
++//
++// Only polynomial pieces are supported here (what Profile 5 streams use);
++// MMR pieces are left untouched rather than failing playback.
++void pass_dovi_reshape(struct gl_shader_cache *sc,
++                       const struct pl_dovi_metadata *dovi)
++{
++    if (!dovi)
++        return;
++
++    bool has_mmr = false;
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &dovi->comp[c];
++        int np = comp->num_pivots;
++        for (int i = 0; i + 1 < np && i < 8; i++) {
++            if (comp->method[i] == 1)
++                has_mmr = true;
++        }
++    }
++    if (has_mmr)
++        return;
++
++    static const char comp_ch[3] = {'r', 'g', 'b'};
++    gl_sc_uniform_dynamic(sc);
++    GLSLF("// Dolby Vision reshaping\n");
++    GLSLF("{\n");
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &dovi->comp[c];
++        int np = comp->num_pivots;
++        if (np < 2)
++            continue;
++
++        float ipiv[7];
++        for (int k = 0; k < 7; k++)
++            ipiv[k] = (k < np - 2) ? comp->pivots[k + 1] : 1e9f;
++        float coef[8][3];
++        for (int i = 0; i < 8; i++) {
++            int src = i < np - 1 ? i : np - 2;
++            for (int k = 0; k < 3; k++)
++                coef[i][k] = comp->poly_coeffs[src][k];
++        }
++
++        char name[32];
++        snprintf(name, sizeof(name), "dovi%d_lo", c);
++        gl_sc_uniform_f(sc, name, comp->pivots[0]);
++        snprintf(name, sizeof(name), "dovi%d_hi", c);
++        gl_sc_uniform_f(sc, name, comp->pivots[np - 1]);
++        for (int k = 0; k < 7; k++) {
++            snprintf(name, sizeof(name), "dovi%d_p%d", c, k + 1);
++            gl_sc_uniform_f(sc, name, ipiv[k]);
++        }
++        for (int i = 0; i < 8; i++) {
++            snprintf(name, sizeof(name), "dovi%d_c%d", c, i);
++            gl_sc_uniform_vec3(sc, name, coef[i]);
++        }
++
++        GLSLF("  {\n");
++        GLSLF("    float s = clamp(color.%c, dovi%d_lo, dovi%d_hi);\n",
++              comp_ch[c], c, c);
++        GLSLF("    vec3 c = mix(mix(mix(dovi%d_c0, dovi%d_c1, step(dovi%d_p1, s)),"
++              " mix(dovi%d_c2, dovi%d_c3, step(dovi%d_p3, s)), step(dovi%d_p2, s)),"
++              " mix(mix(dovi%d_c4, dovi%d_c5, step(dovi%d_p5, s)),"
++              " mix(dovi%d_c6, dovi%d_c7, step(dovi%d_p7, s)), step(dovi%d_p6, s)),"
++              " step(dovi%d_p4, s));\n",
++              c, c, c, c, c, c, c, c, c, c, c, c, c, c, c);
++        GLSLF("    color.%c = clamp((c.z * s + c.y) * s + c.x, 0.0, 1.0);\n",
++              comp_ch[c]);
++        GLSLF("  }\n");
++    }
++    GLSLF("}\n");
++}
++
  void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
                      const struct pl_color_space *src, const struct pl_color_space *dst,
                      enum mp_csp_light src_light, enum mp_csp_light dst_light,
@@ -86,7 +194,7 @@ index b96bb97..6986b8e 100644
  {
      GLSLF("// color mapping\n");
  
-@@ -866,7 +866,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -866,7 +946,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
      bool need_linear = src->transfer != dst->transfer ||
                         src->primaries != dst->primaries ||
                         src->hdr.max_luma != dst->hdr.max_luma ||
@@ -95,7 +203,7 @@ index b96bb97..6986b8e 100644
  
      if (need_linear && !is_linear) {
          // We also pull it up so that 1.0 is the reference white
-@@ -874,6 +874,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -874,6 +954,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
          is_linear = true;
      }
  
@@ -115,15 +223,17 @@ index b96bb97..6986b8e 100644
      GLSLF("color.rgb *= vec3(%f);\n", pl_color_transfer_nominal_peak(src->transfer));
  
 diff --git a/video/out/gpu/video_shaders.h b/video/out/gpu/video_shaders.h
-index caa50d2..15fd01a 100644
+index caa50d2..69c615c 100644
 --- a/video/out/gpu/video_shaders.h
 +++ b/video/out/gpu/video_shaders.h
-@@ -50,7 +50,7 @@ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
+@@ -50,7 +50,9 @@ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
  void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
                      const struct pl_color_space *src, const struct pl_color_space *dst,
                      enum mp_csp_light src_light, enum mp_csp_light dst_light,
 -                    const struct gl_tone_map_opts *opts);
 +                    const struct gl_tone_map_opts *opts, bool dovi_ipt);
++void pass_dovi_reshape(struct gl_shader_cache *sc,
++                       const struct pl_dovi_metadata *dovi);
  
  void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
                          AVLFG *lfg, enum pl_color_transfer trc);
