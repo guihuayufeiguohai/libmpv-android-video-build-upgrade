@@ -1,0 +1,86 @@
+diff --git a/video/out/opengl/ra_gl.c b/video/out/opengl/ra_gl.c
+index abeff23..b4fa497 100644
+--- a/video/out/opengl/ra_gl.c
++++ b/video/out/opengl/ra_gl.c
+@@ -11,6 +11,7 @@ struct ra_gl {
+     GL *gl;
+     bool debug_enable;
+     bool timer_active; // hack for GL_TIME_ELAPSED limitations
++    bool pending_offscreen; // offscreen raster pass not yet submitted
+ };
+ 
+ // For ra_tex.priv
+@@ -675,14 +676,36 @@ static bool gl_buf_poll(struct ra *ra, struct ra_buf *buf)
+     return !buf_gl->fence;
+ }
+ 
++// Work around a Mali GLES driver bug (observed on Mali-G31/G52, e.g. driver
++// v1.r21p0): if an offscreen raster pass is still pending in the command
++// stream and the next draw targets the default framebuffer, the driver
++// reports GL_OUT_OF_MEMORY and leaves the default framebuffer black. Calling
++// glFlush() before switching to the default framebuffer submits the pending
++// commands and restores the output; glFinish() is not needed.
++static void gl_flush_before_default_fb(struct ra_gl *p, GLuint fbo)
++{
++    if (!p->gl->es)
++        return;
++    if (fbo) {
++        p->pending_offscreen = true;
++        return;
++    }
++    if (p->pending_offscreen) {
++        p->gl->Flush();
++        p->pending_offscreen = false;
++    }
++}
++
+ static void gl_clear(struct ra *ra, struct ra_tex *dst, float color[4],
+                      struct mp_rect *scissor)
+ {
+-    GL *gl = ra_gl_get(ra);
++    struct ra_gl *p = ra->priv;
++    GL *gl = p->gl;
+ 
+     mp_assert(dst->params.render_dst);
+     struct ra_tex_gl *dst_gl = dst->priv;
+ 
++    gl_flush_before_default_fb(p, dst_gl->fbo);
+     gl->BindFramebuffer(GL_FRAMEBUFFER, dst_gl->fbo);
+ 
+     gl->Scissor(scissor->x0, scissor->y0,
+@@ -700,7 +723,8 @@ static void gl_clear(struct ra *ra, struct ra_tex *dst, float color[4],
+ static void gl_blit(struct ra *ra, struct ra_tex *dst, struct ra_tex *src,
+                     struct mp_rect *dst_rc, struct mp_rect *src_rc)
+ {
+-    GL *gl = ra_gl_get(ra);
++    struct ra_gl *p = ra->priv;
++    GL *gl = p->gl;
+ 
+     mp_assert(src->params.blit_src);
+     mp_assert(dst->params.blit_dst);
+@@ -708,6 +732,7 @@ static void gl_blit(struct ra *ra, struct ra_tex *dst, struct ra_tex *src,
+     struct ra_tex_gl *src_gl = src->priv;
+     struct ra_tex_gl *dst_gl = dst->priv;
+ 
++    gl_flush_before_default_fb(p, dst_gl->fbo);
+     gl->BindFramebuffer(GL_READ_FRAMEBUFFER, src_gl->fbo);
+     gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_gl->fbo);
+     gl->BlitFramebuffer(src_rc->x0, src_rc->y0, src_rc->x1, src_rc->y1,
+@@ -1039,7 +1064,8 @@ static void disable_binding(struct ra *ra, struct ra_renderpass *pass,
+ static void gl_renderpass_run(struct ra *ra,
+                               const struct ra_renderpass_run_params *params)
+ {
+-    GL *gl = ra_gl_get(ra);
++    struct ra_gl *p = ra->priv;
++    GL *gl = p->gl;
+     struct ra_renderpass *pass = params->pass;
+     struct ra_renderpass_gl *pass_gl = pass->priv;
+ 
+@@ -1054,6 +1080,7 @@ static void gl_renderpass_run(struct ra *ra,
+         struct ra_tex_gl *target_gl = params->target->priv;
+         mp_assert(params->target->params.render_dst);
+         mp_assert(params->target->params.format == pass->params.target_format);
++        gl_flush_before_default_fb(p, target_gl->fbo);
+         gl->BindFramebuffer(GL_FRAMEBUFFER, target_gl->fbo);
+         if (pass->params.invalidate_target && gl->InvalidateFramebuffer) {
+             GLenum fb = target_gl->fbo ? GL_COLOR_ATTACHMENT0 : GL_COLOR;
