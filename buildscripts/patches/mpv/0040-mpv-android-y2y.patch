@@ -51,10 +51,18 @@ index d87b566..2bda871 100644
      // this does *not* require setting host_mutable. Otherwise, the initial
      // data is undefined.
 diff --git a/video/out/hwdec/hwdec_aimagereader.c b/video/out/hwdec/hwdec_aimagereader.c
-index 55883c0..8392a01 100644
+index 55883c0..59f8879 100644
 --- a/video/out/hwdec/hwdec_aimagereader.c
 +++ b/video/out/hwdec/hwdec_aimagereader.c
-@@ -41,6 +41,10 @@ struct priv_owner {
+@@ -19,6 +19,7 @@
+ 
+ #include <assert.h>
+ #include <dlfcn.h>
++#include <string.h>
+ #include <EGL/egl.h>
+ #include <media/NdkImageReader.h>
+ #include <android/native_window_jni.h>
+@@ -41,6 +42,10 @@ struct priv_owner {
      AImageReader *reader;
      jobject surface;
      void *lib_handle;
@@ -65,23 +73,33 @@ index 55883c0..8392a01 100644
  
      media_status_t (*AImageReader_newWithUsage)(
          int32_t, int32_t, int32_t, uint64_t, int32_t, AImageReader **);
-@@ -153,6 +157,15 @@ static int init(struct ra_hwdec *hw)
+@@ -153,6 +158,25 @@ static int init(struct ra_hwdec *hw)
      else
          hw->glsl_extensions = es2_exts;
  
 +    // Y2Y sampling (__samplerExternal2DY2YEXT) needs GL_EXT_YUV_target and
 +    // ESSL3 external textures. When unavailable we keep the legacy RGB0
 +    // path so non-Dolby-Vision playback keeps its zero-copy hardware decode.
-+    p->y2y = gl_check_extension(gl->extensions, "GL_EXT_YUV_target") &&
++    // Only vo=gpu-next (libplacebo) understands IMGFMT_ANDROID_Y2Y; legacy
++    // vo=gpu has no Y2Y sampler and would render a black frame, so keep it on
++    // the RGB0 OES path (P8 base layer is standard HDR10 YCbCr; P5 is routed
++    // to copy-back by the app on vo=gpu).
++    const char *vo_name = hw->ra_ctx && hw->ra_ctx->vo && hw->ra_ctx->vo->driver
++                          ? hw->ra_ctx->vo->driver->name : NULL;
++    bool vo_supports_y2y = vo_name && !strcmp(vo_name, "gpu-next");
++    p->y2y = vo_supports_y2y &&
++             gl_check_extension(gl->extensions, "GL_EXT_YUV_target") &&
 +             gl_check_extension(gl->extensions, es3_exts[0]);
-+    MP_VERBOSE(hw, "GL_EXT_YUV_target %s; using %s external sampling\n",
-+               p->y2y ? "available" : "unavailable",
-+               p->y2y ? "Y2Y" : "RGB0");
++    MP_VERBOSE(hw, "GL_EXT_YUV_target %s; using %s external sampling (vo=%s)\n",
++               gl_check_extension(gl->extensions, "GL_EXT_YUV_target")
++                   ? "available" : "unavailable",
++               p->y2y ? "Y2Y" : "RGB0",
++               vo_name ? vo_name : "?");
 +
      // This sets the upper bound for AImages we can acquire from this reader
      // (incl. ones currently queued) at the same time.
      // The documentation recommends a margin of 2 for acquireLatestImage to
-@@ -263,8 +276,28 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
+@@ -263,8 +287,28 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
      o->AImageReader_setImageListener(o->reader, &listener);
  
      mapper->dst_params = mapper->src_params;
@@ -111,7 +129,7 @@ index 55883c0..8392a01 100644
  
      // texture creation
      gl->GenTextures(1, &p->gl_texture);
-@@ -284,6 +317,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
+@@ -284,6 +328,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
          .render_src = true,
          .src_linear = true,
          .external_oes = true,
@@ -120,10 +138,10 @@ index 55883c0..8392a01 100644
  
      if (params.format->ctype != RA_CTYPE_UNORM)
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
-index b6d6930..2ee2951 100644
+index 01f8fb7..eb53c68 100644
 --- a/video/out/vo_gpu_next.c
 +++ b/video/out/vo_gpu_next.c
-@@ -762,6 +762,7 @@ static pl_tex hwdec_get_tex(struct priv *p, struct ra_hwdec_mapper *mapper, int
+@@ -781,6 +781,7 @@ static pl_tex hwdec_get_tex(struct priv *p, struct ra_hwdec_mapper *mapper, int
          struct pl_opengl_wrap_params par = {
              .width = ratex->params.w,
              .height = ratex->params.h,

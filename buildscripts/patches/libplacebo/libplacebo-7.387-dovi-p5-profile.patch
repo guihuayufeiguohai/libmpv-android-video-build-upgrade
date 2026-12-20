@@ -1,0 +1,31 @@
+diff --git a/src/include/libplacebo/colorspace.h b/src/include/libplacebo/colorspace.h
+index 5243725..e6fe0c0 100644
+--- a/src/include/libplacebo/colorspace.h
++++ b/src/include/libplacebo/colorspace.h
+@@ -135,6 +135,12 @@ struct pl_dovi_metadata {
+     pl_matrix3x3 nonlinear;     // before PQ, also called "ycc_to_rgb"
+     pl_matrix3x3 linear;        // after PQ, also called "rgb_to_lms"
+ 
++    // RPU header flags for consumers that decode Dolby Vision outside
++    // libplacebo's full shader pipeline (e.g. mpv's legacy vo_gpu):
++    // profile 0 = Profile 5 (IPT-PQ-C2); full_range = BL full-range flag.
++    int profile;
++    bool full_range;
++
+     // Reshape data, grouped by component
+     struct pl_reshape_data {
+         uint8_t num_pivots;
+diff --git a/src/include/libplacebo/utils/libav_internal.h b/src/include/libplacebo/utils/libav_internal.h
+index a1b99a0..b5482fa 100644
+--- a/src/include/libplacebo/utils/libav_internal.h
++++ b/src/include/libplacebo/utils/libav_internal.h
+@@ -969,6 +969,9 @@ PL_LIBAV_API void pl_map_dovi_metadata(struct pl_dovi_metadata *out,
+     mapping = av_dovi_get_mapping(data);
+     color = av_dovi_get_color(data);
+ 
++    out->profile = header->vdr_rpu_profile;
++    out->full_range = header->bl_video_full_range_flag;
++
+     for (int i = 0; i < 3; i++)
+         out->nonlinear_offset[i] = av_q2d(color->ycc_to_rgb_offset[i]);
+     for (int i = 0; i < 9; i++) {

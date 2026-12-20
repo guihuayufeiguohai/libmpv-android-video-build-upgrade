@@ -44,6 +44,10 @@ if [ ! -f .android_ready ]; then
 	# pulse for several seconds at a time on Dolby Vision P8 content.
 	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-disable-dynamic-tonemap.patch
 
+	# Expose DV RPU profile / full-range flags in pl_dovi_metadata so mpv's
+	# legacy vo_gpu can tell Profile 5 (IPT-PQ-C2) from Profile 8 (HDR10 base).
+	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-dovi-p5-profile.patch
+
 	# Keep Dolby Vision Profile 8 on static HDR10 tone mapping: do not feed
 	# its dynamic L1 max/avg_pq into the generic tone mapper's CIE-Y input
 	# range (otherwise the picture re-normalises and pumps as L1 changes).

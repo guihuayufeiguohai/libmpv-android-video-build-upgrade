@@ -1,0 +1,117 @@
+diff --git a/video/csputils.c b/video/csputils.c
+index 695f23f..3bfb33e 100644
+--- a/video/csputils.c
++++ b/video/csputils.c
+@@ -310,10 +310,19 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
+     enum pl_color_system colorspace = params->repr.sys;
+     if (colorspace <= PL_COLOR_SYSTEM_UNKNOWN || colorspace >= PL_COLOR_SYSTEM_COUNT)
+         colorspace = PL_COLOR_SYSTEM_BT_601;
++    // Dolby Vision Profile 5 (IPT-PQ-C2): IPT -> L'M'S' before the PQ EOTF,
++    // then LMS -> linear RGB after linearization (applied in pass_color_map).
++    // Profile 8 keeps the standard BT.2020 YCbCr matrix because its base layer
++    // is HDR10-compatible YCbCr. Detection uses the RPU profile/full-range
++    // flags exposed by libplacebo's pl_map_dovi_metadata().
++    bool dovi_ipt = colorspace == PL_COLOR_SYSTEM_DOLBYVISION &&
++                    params->repr.dovi &&
++                    params->repr.dovi->profile == 0 &&
++                    params->repr.dovi->full_range;
+     // Not supported. TODO: replace with pl_color_repr_decode
+     if (colorspace == PL_COLOR_SYSTEM_BT_2100_PQ ||
+         colorspace == PL_COLOR_SYSTEM_BT_2100_HLG ||
+-        colorspace == PL_COLOR_SYSTEM_DOLBYVISION) {
++        (colorspace == PL_COLOR_SYSTEM_DOLBYVISION && !dovi_ipt)) {
+         colorspace = PL_COLOR_SYSTEM_BT_2020_NC;
+     }
+     enum pl_color_levels levels_in = params->repr.levels;
+@@ -356,6 +365,19 @@ void mp_get_csp_matrix(struct mp_csp_params *params, struct pl_transform3x3 *m)
+         };
+         break;
+     }
++    case PL_COLOR_SYSTEM_DOLBYVISION: {
++        // IPT-PQ-C2 (Profile 5): IPT -> L'M'S' coefficients from libplacebo's
++        // pl_ipt_ipt2lms (same as the iOS ipt_c2_p5 patch). P5 is full-range
++        // with P/T offset-binary centred at 0.5, so force FULL range to make
++        // the generic levels code subtract the 0.5 chroma centre.
++        *m = (struct pl_transform3x3) {{
++            {{1.0,  0.0975689,  0.205226},
++             {1.0, -0.1138760,  0.133217},
++             {1.0,  0.0326151, -0.676887}},
++        }};
++        levels_in = PL_COLOR_LEVELS_FULL;
++        break;
++    }
+     default:
+         MP_ASSERT_UNREACHABLE();
+     };
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 0c0eb5b..272dfa8 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -2942,7 +2942,12 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
+     }
+ 
+     // Adapt from src to dst as necessary
+-    pass_color_map(p->sc, p->use_linear && !osd, &src, &dst, src_light, dst_light, &tone_map);
++    bool dovi_ipt = p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++                    p->image_params.repr.dovi &&
++                    p->image_params.repr.dovi->profile == 0 &&
++                    p->image_params.repr.dovi->full_range;
++    pass_color_map(p->sc, p->use_linear && !osd, &src, &dst, src_light, dst_light,
++                   &tone_map, dovi_ipt);
+ 
+     if (!osd) {
+         struct mp_csp_params cparams = MP_CSP_PARAMS_DEFAULTS;
+diff --git a/video/out/gpu/video_shaders.c b/video/out/gpu/video_shaders.c
+index b96bb97..6986b8e 100644
+--- a/video/out/gpu/video_shaders.c
++++ b/video/out/gpu/video_shaders.c
+@@ -845,7 +845,7 @@ static void pass_tone_map(struct gl_shader_cache *sc,
+ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+                     const struct pl_color_space *src, const struct pl_color_space *dst,
+                     enum mp_csp_light src_light, enum mp_csp_light dst_light,
+-                    const struct gl_tone_map_opts *opts)
++                    const struct gl_tone_map_opts *opts, bool dovi_ipt)
+ {
+     GLSLF("// color mapping\n");
+ 
+@@ -866,7 +866,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+     bool need_linear = src->transfer != dst->transfer ||
+                        src->primaries != dst->primaries ||
+                        src->hdr.max_luma != dst->hdr.max_luma ||
+-                       need_ootf;
++                       need_ootf || dovi_ipt;
+ 
+     if (need_linear && !is_linear) {
+         // We also pull it up so that 1.0 is the reference white
+@@ -874,6 +874,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+         is_linear = true;
+     }
+ 
++    // Dolby Vision Profile 5: after the PQ EOTF the signal is linear L'M'S',
++    // convert it to linear RGB (same constant as libplacebo pl_ipt_lms2rgb).
++    if (dovi_ipt) {
++        static const float lms2rgb[3][3] = {
++            {  3.4368148f, -2.5067738f,  0.0699519f},
++            { -0.7910582f,  1.9836017f, -0.1925448f},
++            { -0.0257268f, -0.0991418f,  1.1248741f},
++        };
++        gl_sc_uniform_mat3(sc, "dovi_lms2rgb", true, &lms2rgb[0][0]);
++        GLSL(color.rgb = dovi_lms2rgb * color.rgb;)
++    }
++
+     // Pre-scale the incoming values into an absolute scale
+     GLSLF("color.rgb *= vec3(%f);\n", pl_color_transfer_nominal_peak(src->transfer));
+ 
+diff --git a/video/out/gpu/video_shaders.h b/video/out/gpu/video_shaders.h
+index caa50d2..15fd01a 100644
+--- a/video/out/gpu/video_shaders.h
++++ b/video/out/gpu/video_shaders.h
+@@ -50,7 +50,7 @@ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
+ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+                     const struct pl_color_space *src, const struct pl_color_space *dst,
+                     enum mp_csp_light src_light, enum mp_csp_light dst_light,
+-                    const struct gl_tone_map_opts *opts);
++                    const struct gl_tone_map_opts *opts, bool dovi_ipt);
+ 
+ void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
+                         AVLFG *lfg, enum pl_color_transfer trc);

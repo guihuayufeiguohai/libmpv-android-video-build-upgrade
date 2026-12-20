@@ -98,7 +98,7 @@ index ea9362b..c124b86 100644
      }
  
 diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
-index 31da7ff..98213ee 100644
+index 31da7ff..74e7ef5 100644
 --- a/libavcodec/mediacodecdec_common.c
 +++ b/libavcodec/mediacodecdec_common.c
 @@ -191,6 +191,7 @@ static uint64_t mcdec_map_channel_mask(AVCodecContext *avctx,
@@ -127,17 +127,29 @@ index 31da7ff..98213ee 100644
      case COLOR_FormatYUV420SemiPlanar:
      case COLOR_QCOM_FormatYUV420SemiPlanar:
      case COLOR_QCOM_FormatYUV420SemiPlanar32m:
-@@ -850,6 +855,13 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+@@ -850,7 +855,25 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
      if (ret < 0)
          goto fail;
  
 +    /* Surface output is already converted by the codec */
-+    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO && !s->surface &&
-+        avctx->bits_per_raw_sample > 8) {
++    int want_p010 = avctx->codec_type == AVMEDIA_TYPE_VIDEO && !s->surface &&
++                    avctx->bits_per_raw_sample > 8;
++    if (want_p010) {
 +        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUV420P010);
 +        av_log(avctx, AV_LOG_DEBUG, "Requesting 10-bit (P010) output\n");
 +    }
 +
      status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
++    if (status < 0 && want_p010) {
++        /* Low-end devices (e.g. Android 10 TVs) often reject P010 (0x36)
++         * byte-buffer output. Fall back to 8-bit NV12 so hardware decoding
++         * still works: P5 IPT decode stays colour-correct, just 8-bit. */
++        av_log(avctx, AV_LOG_INFO,
++            "P010 byte-buffer output rejected (status = %d), retrying with NV12\n",
++            status);
++        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUV420SemiPlanar);
++        status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
++    }
      if (status < 0) {
          char *desc = ff_AMediaFormat_toString(format);
+         av_log(avctx, AV_LOG_ERROR,
