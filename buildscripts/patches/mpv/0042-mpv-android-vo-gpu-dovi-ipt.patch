@@ -37,10 +37,31 @@ index 695f23f..24c4fb4 100644
          MP_ASSERT_UNREACHABLE();
      };
 diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
-index 0c0eb5b..2fec2ff 100644
+index 0c0eb5b..3bbb9ab 100644
 --- a/video/out/gpu/video.c
 +++ b/video/out/gpu/video.c
-@@ -1012,7 +1012,20 @@ static void init_video(struct gl_video *p)
+@@ -167,6 +167,11 @@ struct gl_video {
+ 
+     struct ra_tex *dither_texture;
+ 
++    // Dolby Vision Profile 5 polynomial reshaping LUT (1024x1 RGB16).
++    struct ra_tex *dovi_lut_tex;
++    uint64_t dovi_lut_hash;
++    bool dovi_mmr_warned;
++
+     struct mp_image_params real_image_params;   // configured format
+     struct mp_image_params image_params;        // texture format (mind hwdec case)
+     struct mp_image_params target_params;       // target format
+@@ -665,6 +670,8 @@ static void uninit_rendering(struct gl_video *p)
+         uninit_scaler(p, &p->scaler[n]);
+ 
+     ra_tex_free(p->ra, &p->dither_texture);
++    ra_tex_free(p->ra, &p->dovi_lut_tex);
++    p->dovi_lut_hash = 0;
+ 
+     for (int n = 0; n < 4; n++) {
+         ra_tex_free(p->ra, &p->merge_tex[n]);
+@@ -1012,7 +1019,20 @@ static void init_video(struct gl_video *p)
      }
      p->color_swizzle[4] = '\0';
  
@@ -62,19 +83,173 @@ index 0c0eb5b..2fec2ff 100644
      mp_image_params_guess_csp(&p->image_params);
  
      av_lfg_init(&p->lfg, 1);
-@@ -2576,6 +2589,11 @@ static void pass_convert_yuv(struct gl_video *p)
+@@ -2552,6 +2572,150 @@ static void pass_read_tex(struct gl_video *p, struct ra_tex *tex)
+     copy_image(p, &(int){0}, img);
+ }
+ 
++// Hash only the reshape fields that affect the LUT, so identical curves do
++// not trigger a re-upload (curves can change every frame on P5).
++static uint64_t dovi_reshape_hash(const struct pl_dovi_metadata *dovi)
++{
++    uint64_t h = 1469598103934665603ULL;
++#define DOVI_HASH(ptr, len) do {                                        \
++        const uint8_t *hp = (const uint8_t *)(ptr);                     \
++        for (size_t hi = 0; hi < (size_t)(len); hi++) {                 \
++            h ^= hp[hi];                                                \
++            h *= 1099511628211ULL;                                      \
++        }                                                               \
++    } while (0)
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &dovi->comp[c];
++        int np = comp->num_pivots;
++        DOVI_HASH(&np, sizeof(np));
++        if (np >= 2 && np <= 9) {
++            DOVI_HASH(comp->pivots, np * sizeof(comp->pivots[0]));
++            DOVI_HASH(comp->method, (np - 1) * sizeof(comp->method[0]));
++            DOVI_HASH(comp->poly_coeffs,
++                      (np - 1) * sizeof(comp->poly_coeffs[0]));
++        }
++    }
++#undef DOVI_HASH
++    return h ? h : 1;
++}
++
++// Pre-evaluate the per-frame polynomial reshaping curves into a 1024-entry
++// RGB16 LUT texture. Evaluated at texel centres so the shader's LUT_POS()
++// lookup matches the coded 10-bit value.
++static void update_dovi_reshape_lut(struct gl_video *p,
++                                    const struct pl_dovi_metadata *dovi)
++{
++    if (!dovi)
++        return;
++
++    bool has_mmr = false;
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &dovi->comp[c];
++        for (int i = 0; i + 1 < comp->num_pivots && i < 8; i++) {
++            if (comp->method[i] == 1)
++                has_mmr = true;
++        }
++    }
++    if (has_mmr) {
++        if (!p->dovi_mmr_warned) {
++            MP_WARN(p, "Dolby Vision MMR reshaping is not supported by "
++                    "vo_gpu; P5 colours may be inaccurate.\n");
++            p->dovi_mmr_warned = true;
++        }
++        ra_tex_free(p->ra, &p->dovi_lut_tex);
++        p->dovi_lut_hash = 0;
++        return;
++    }
++
++    uint64_t hash = dovi_reshape_hash(dovi);
++    if (p->dovi_lut_tex && hash == p->dovi_lut_hash)
++        return;
++
++    if (!p->dovi_lut_tex) {
++        const struct ra_format *fmt = ra_find_unorm_format(p->ra, 2, 4);
++        if (!fmt)
++            fmt = ra_find_float16_format(p->ra, 4);
++        if (!fmt) {
++            MP_WARN(p, "No suitable format for Dolby Vision reshape LUT.\n");
++            p->dovi_lut_hash = 0;
++            return;
++        }
++        struct ra_tex_params params = {
++            .dimensions = 2,
++            .w = 1024,
++            .h = 1,
++            .d = 1,
++            .format = fmt,
++            .render_src = true,
++            .host_mutable = true,
++            .src_linear = fmt->linear_filter,
++            .src_repeat = false,
++        };
++        p->dovi_lut_tex = ra_tex_create(p->ra, &params);
++        if (!p->dovi_lut_tex) {
++            MP_WARN(p, "Failed creating Dolby Vision reshape LUT texture.\n");
++            p->dovi_lut_hash = 0;
++            return;
++        }
++    }
++
++    const struct ra_format *fmt = p->dovi_lut_tex->params.format;
++    bool is_float = fmt->ctype == RA_CTYPE_FLOAT;
++    size_t elem = is_float ? sizeof(float) : sizeof(uint16_t);
++    void *data = talloc_array(NULL, uint8_t, 1024 * 4 * elem);
++    for (int i = 0; i < 1024; i++) {
++        float x = (i + 0.5f) / 1024.0f;
++        for (int c = 0; c < 3; c++) {
++            const struct pl_reshape_data *comp = &dovi->comp[c];
++            int np = comp->num_pivots;
++            float y = x;
++            if (np >= 2) {
++                float lo = comp->pivots[0], hi = comp->pivots[np - 1];
++                float s = MPCLAMP(x, lo, hi);
++                int seg = 0;
++                for (int k = 0; k + 1 < np - 1; k++) {
++                    if (s >= comp->pivots[k + 1])
++                        seg = k + 1;
++                }
++                if (seg > 7)
++                    seg = 7;
++                float c0 = comp->poly_coeffs[seg][0];
++                float c1 = comp->poly_coeffs[seg][1];
++                float c2 = comp->poly_coeffs[seg][2];
++                y = (c2 * s + c1) * s + c0;
++                if (!isfinite(y))
++                    y = 0.0f;
++                y = MPCLAMP(y, 0.0f, 1.0f);
++            }
++            if (is_float)
++                ((float *)data)[i * 4 + c] = y;
++            else
++                ((uint16_t *)data)[i * 4 + c] =
++                    (uint16_t)lroundf(y * 65535.0f);
++        }
++        if (is_float)
++            ((float *)data)[i * 4 + 3] = 1.0f;
++        else
++            ((uint16_t *)data)[i * 4 + 3] = 65535;
++    }
++
++    struct ra_tex_upload_params up = {
++        .tex = p->dovi_lut_tex,
++        .src = data,
++        .stride = 1024 * 4 * elem,
++        .invalidate = false,
++    };
++    bool ok = p->ra->fns->tex_upload(p->ra, &up);
++    talloc_free(data);
++    if (!ok) {
++        MP_WARN(p, "Failed uploading Dolby Vision reshape LUT.\n");
++        ra_tex_free(p->ra, &p->dovi_lut_tex);
++        p->dovi_lut_hash = 0;
++        return;
++    }
++    p->dovi_lut_hash = hash;
++}
++
+ // yuv conversion, and any other conversions before main up/down-scaling
+ static void pass_convert_yuv(struct gl_video *p)
+ {
+@@ -2576,6 +2740,14 @@ static void pass_convert_yuv(struct gl_video *p)
      // We always explicitly normalize the range in pass_read_video
      cparams.input_bits = cparams.texture_bits = 0;
  
 +    // Dolby Vision Profile 5: undo the per-frame polynomial reshaping before
 +    // the IPT -> L'M'S' colour matrix.
-+    if (cparams.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && cparams.repr.dovi)
-+        pass_dovi_reshape(p->sc, cparams.repr.dovi);
++    if (cparams.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && cparams.repr.dovi) {
++        update_dovi_reshape_lut(p, cparams.repr.dovi);
++        if (p->dovi_lut_tex)
++            pass_dovi_reshape(p->sc, p->dovi_lut_tex);
++    }
 +
      // Conversion to RGB. For RGB itself, this still applies e.g. brightness
      // and contrast controls, or expansion of e.g. LSB-packed 10 bit data.
      struct pl_transform3x3 m = {0};
-@@ -2942,7 +2960,9 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
+@@ -2942,7 +3114,9 @@ static void pass_colormanage(struct gl_video *p, struct pl_color_space src,
      }
  
      // Adapt from src to dst as necessary
@@ -85,7 +260,7 @@ index 0c0eb5b..2fec2ff 100644
  
      if (!osd) {
          struct mp_csp_params cparams = MP_CSP_PARAMS_DEFAULTS;
-@@ -3223,6 +3243,12 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
+@@ -3223,6 +3397,12 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
      if (!pass_upload_image(p, mpi, id))
          return false;
  
@@ -99,7 +274,7 @@ index 0c0eb5b..2fec2ff 100644
          MPSWAP(int, p->texture_w, p->texture_h);
  
 diff --git a/video/out/gpu/video_shaders.c b/video/out/gpu/video_shaders.c
-index b96bb97..0c18faf 100644
+index b96bb97..be13d7d 100644
 --- a/video/out/gpu/video_shaders.c
 +++ b/video/out/gpu/video_shaders.c
 @@ -16,6 +16,7 @@
@@ -110,7 +285,7 @@ index b96bb97..0c18faf 100644
  
  #include <libplacebo/colorspace.h>
  
-@@ -842,10 +843,90 @@ static void pass_tone_map(struct gl_shader_cache *sc,
+@@ -842,10 +843,38 @@ static void pass_tone_map(struct gl_shader_cache *sc,
  // will detect the peak instead of relying on metadata. Note that this requires
  // the caller to have already bound the appropriate SSBO and set up the compute
  // shader metadata
@@ -119,79 +294,27 @@ index b96bb97..0c18faf 100644
 +// The coded I/P/T samples are a per-frame polynomial reshaping of the IPT
 +// signal; libplacebo applies these curves before its colour conversion. The
 +// legacy vo_gpu pipeline needs the same step or P5 colours come out wrong
-+// (cyan/dark). Old vo_gpu only has scalar/vec2/vec3 uniforms, so always emit
-+// the same fixed 8-interval branchless tree and feed the per-frame curve
-+// through uniforms: the shader text stays identical across frames and only
-+// uniform values are updated (no per-frame recompilation).
-+//
-+// Only polynomial pieces are supported here (what Profile 5 streams use);
-+// MMR pieces are left untouched rather than failing playback.
-+void pass_dovi_reshape(struct gl_shader_cache *sc,
-+                       const struct pl_dovi_metadata *dovi)
++// (cyan/dark). The curves are pre-evaluated on the CPU into a 1024x1 RGB16
++// LUT texture (one entry per 10-bit code) and sampled three times in the
++// shader: this keeps the uniform count low (Mali-G31 returned
++// GL_OUT_OF_MEMORY with ~45 reshape uniforms) and is cheaper per pixel.
++// MMR pieces are not supported by this lightweight path; the caller skips
++// the LUT in that case.
++void pass_dovi_reshape(struct gl_shader_cache *sc, struct ra_tex *lut)
 +{
-+    if (!dovi)
++    if (!lut)
 +        return;
 +
-+    bool has_mmr = false;
-+    for (int c = 0; c < 3; c++) {
-+        const struct pl_reshape_data *comp = &dovi->comp[c];
-+        int np = comp->num_pivots;
-+        for (int i = 0; i + 1 < np && i < 8; i++) {
-+            if (comp->method[i] == 1)
-+                has_mmr = true;
-+        }
-+    }
-+    if (has_mmr)
-+        return;
-+
-+    static const char comp_ch[3] = {'r', 'g', 'b'};
-+    gl_sc_uniform_dynamic(sc);
-+    GLSLF("// Dolby Vision reshaping\n");
-+    GLSLF("{\n");
-+    for (int c = 0; c < 3; c++) {
-+        const struct pl_reshape_data *comp = &dovi->comp[c];
-+        int np = comp->num_pivots;
-+        if (np < 2)
-+            continue;
-+
-+        float ipiv[7];
-+        for (int k = 0; k < 7; k++)
-+            ipiv[k] = (k < np - 2) ? comp->pivots[k + 1] : 1e9f;
-+        float coef[8][3];
-+        for (int i = 0; i < 8; i++) {
-+            int src = i < np - 1 ? i : np - 2;
-+            for (int k = 0; k < 3; k++)
-+                coef[i][k] = comp->poly_coeffs[src][k];
-+        }
-+
-+        char name[32];
-+        snprintf(name, sizeof(name), "dovi%d_lo", c);
-+        gl_sc_uniform_f(sc, name, comp->pivots[0]);
-+        snprintf(name, sizeof(name), "dovi%d_hi", c);
-+        gl_sc_uniform_f(sc, name, comp->pivots[np - 1]);
-+        for (int k = 0; k < 7; k++) {
-+            snprintf(name, sizeof(name), "dovi%d_p%d", c, k + 1);
-+            gl_sc_uniform_f(sc, name, ipiv[k]);
-+        }
-+        for (int i = 0; i < 8; i++) {
-+            snprintf(name, sizeof(name), "dovi%d_c%d", c, i);
-+            gl_sc_uniform_vec3(sc, name, coef[i]);
-+        }
-+
-+        GLSLF("  {\n");
-+        GLSLF("    float s = clamp(color.%c, dovi%d_lo, dovi%d_hi);\n",
-+              comp_ch[c], c, c);
-+        GLSLF("    vec3 c = mix(mix(mix(dovi%d_c0, dovi%d_c1, step(dovi%d_p1, s)),"
-+              " mix(dovi%d_c2, dovi%d_c3, step(dovi%d_p3, s)), step(dovi%d_p2, s)),"
-+              " mix(mix(dovi%d_c4, dovi%d_c5, step(dovi%d_p5, s)),"
-+              " mix(dovi%d_c6, dovi%d_c7, step(dovi%d_p7, s)), step(dovi%d_p6, s)),"
-+              " step(dovi%d_p4, s));\n",
-+              c, c, c, c, c, c, c, c, c, c, c, c, c, c, c);
-+        GLSLF("    color.%c = clamp((c.z * s + c.y) * s + c.x, 0.0, 1.0);\n",
-+              comp_ch[c]);
-+        GLSLF("  }\n");
-+    }
-+    GLSLF("}\n");
++    gl_sc_uniform_texture(sc, "dovi_lut", lut);
++    GLSL("// Dolby Vision reshaping\n")
++    GLSL("{\n"
++         "    float r = LUT_POS(clamp(color.r, 0.0, 1.0), 1024.0);\n"
++         "    float g = LUT_POS(clamp(color.g, 0.0, 1.0), 1024.0);\n"
++         "    float b = LUT_POS(clamp(color.b, 0.0, 1.0), 1024.0);\n"
++         "    color.rgb = vec3(texture(dovi_lut, vec2(r, 0.5)).r,\n"
++         "                     texture(dovi_lut, vec2(g, 0.5)).g,\n"
++         "                     texture(dovi_lut, vec2(b, 0.5)).b);\n"
++         "}\n");
 +}
 +
  void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
@@ -202,7 +325,7 @@ index b96bb97..0c18faf 100644
  {
      GLSLF("// color mapping\n");
  
-@@ -866,7 +947,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -866,7 +895,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
      bool need_linear = src->transfer != dst->transfer ||
                         src->primaries != dst->primaries ||
                         src->hdr.max_luma != dst->hdr.max_luma ||
@@ -211,7 +334,7 @@ index b96bb97..0c18faf 100644
  
      if (need_linear && !is_linear) {
          // We also pull it up so that 1.0 is the reference white
-@@ -874,6 +955,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -874,6 +903,22 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
          is_linear = true;
      }
  
@@ -225,23 +348,26 @@ index b96bb97..0c18faf 100644
 +        };
 +        gl_sc_uniform_mat3(sc, "dovi_lms2rgb", true, &lms2rgb[0][0]);
 +        GLSL(color.rgb = dovi_lms2rgb * color.rgb;)
++        // Saturated highlights can leave this matrix with a negative channel.
++        // The tone mapper below feeds values into pow(), so a negative channel
++        // would turn the whole pixel into NaN (black flames/glass on P5).
++        GLSL(color.rgb = max(color.rgb, vec3(0.0));)
 +    }
 +
      // Pre-scale the incoming values into an absolute scale
      GLSLF("color.rgb *= vec3(%f);\n", pl_color_transfer_nominal_peak(src->transfer));
  
 diff --git a/video/out/gpu/video_shaders.h b/video/out/gpu/video_shaders.h
-index caa50d2..69c615c 100644
+index caa50d2..e23680b 100644
 --- a/video/out/gpu/video_shaders.h
 +++ b/video/out/gpu/video_shaders.h
-@@ -50,7 +50,9 @@ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
+@@ -50,7 +50,8 @@ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
  void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
                      const struct pl_color_space *src, const struct pl_color_space *dst,
                      enum mp_csp_light src_light, enum mp_csp_light dst_light,
 -                    const struct gl_tone_map_opts *opts);
 +                    const struct gl_tone_map_opts *opts, bool dovi_ipt);
-+void pass_dovi_reshape(struct gl_shader_cache *sc,
-+                       const struct pl_dovi_metadata *dovi);
++void pass_dovi_reshape(struct gl_shader_cache *sc, struct ra_tex *lut);
  
  void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
                          AVLFG *lfg, enum pl_color_transfer trc);
