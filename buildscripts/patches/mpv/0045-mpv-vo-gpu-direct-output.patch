@@ -1,0 +1,44 @@
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -2923,10 +2923,37 @@
+     compute_src_transform(p, &transform);
+ 
+     GLSLF("// main scaling\n");
+-    finish_pass_tex(p, &p->indirect_tex, p->texture_w, p->texture_h);
+-    struct image src = image_wrap(p->indirect_tex, PLANE_RGB, p->components);
+-    gl_transform_trans(transform, &src.transform);
+-    pass_sample(p, src, scaler, &scaler_conf, scale_factor, vp_w, vp_h);
++    // Single-pass fast path for single-plane hardware frames with the free
++    // bilinear sampler: the current pass already samples the (cropped) source
++    // texture directly, and the final draw to the output FBO rasterises it at
++    // dst_rect size with GPU bilinear filtering. Skipping the source-sized
++    // indirect_tex pass avoids a full extra pass at source resolution (and on
++    // Android where the decoder buffer can be larger than the visible frame,
++    // avoids running the heavy conversion shader on the buffer area at all).
++    // Only taken when nothing requires the intermediate: no linear-light
++    // downscaling, no sigmoid, no hooks, no post-scale transform/crop.
++    bool direct_to_screen = false;
++    if (!use_linear && !use_sigmoid &&
++        scaler_conf.kernel.function == SCALER_BILINEAR &&
++        scale_factor == 1.0 && p->num_tex_hooks == 0 &&
++        p->hwdec_active && p->plane_count == 1 &&
++        p->num_pass_imgs == 1 &&
++        p->texture_offset.m[0][0] == 1.0f &&
++        p->texture_offset.m[1][1] == 1.0f &&
++        p->texture_offset.m[0][1] == 0.0f &&
++        p->texture_offset.m[1][0] == 0.0f &&
++        p->texture_offset.t[0] == 0.0f && p->texture_offset.t[1] == 0.0f &&
++        p->src_rect.x0 == 0 && p->src_rect.y0 == 0 &&
++        p->src_rect.x1 == p->texture_w && p->src_rect.y1 == p->texture_h)
++    {
++        direct_to_screen = true;
++    }
++    if (!direct_to_screen) {
++        finish_pass_tex(p, &p->indirect_tex, p->texture_w, p->texture_h);
++        struct image src = image_wrap(p->indirect_tex, PLANE_RGB, p->components);
++        gl_transform_trans(transform, &src.transform);
++        pass_sample(p, src, scaler, &scaler_conf, scale_factor, vp_w, vp_h);
++    }
+ 
+     // Changes the texture size to display size after main scaler.
+     p->texture_w = vp_w;
