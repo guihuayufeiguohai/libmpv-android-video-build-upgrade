@@ -99,10 +99,18 @@ index 0c0eb5b..2fec2ff 100644
          MPSWAP(int, p->texture_w, p->texture_h);
  
 diff --git a/video/out/gpu/video_shaders.c b/video/out/gpu/video_shaders.c
-index b96bb97..5976129 100644
+index b96bb97..0c18faf 100644
 --- a/video/out/gpu/video_shaders.c
 +++ b/video/out/gpu/video_shaders.c
-@@ -842,10 +842,90 @@ static void pass_tone_map(struct gl_shader_cache *sc,
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <math.h>
++#include <stdio.h>
+ 
+ #include <libplacebo/colorspace.h>
+ 
+@@ -842,10 +843,90 @@ static void pass_tone_map(struct gl_shader_cache *sc,
  // will detect the peak instead of relying on metadata. Note that this requires
  // the caller to have already bound the appropriate SSBO and set up the compute
  // shader metadata
@@ -194,7 +202,7 @@ index b96bb97..5976129 100644
  {
      GLSLF("// color mapping\n");
  
-@@ -866,7 +946,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -866,7 +947,7 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
      bool need_linear = src->transfer != dst->transfer ||
                         src->primaries != dst->primaries ||
                         src->hdr.max_luma != dst->hdr.max_luma ||
@@ -203,7 +211,7 @@ index b96bb97..5976129 100644
  
      if (need_linear && !is_linear) {
          // We also pull it up so that 1.0 is the reference white
-@@ -874,6 +954,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+@@ -874,6 +955,18 @@ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
          is_linear = true;
      }
  
