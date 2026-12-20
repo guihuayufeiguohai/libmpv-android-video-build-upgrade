@@ -1,0 +1,39 @@
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -4066,9 +4066,34 @@
+         if (ok) {
+             struct ra_tex **tex = p->hwdec_mapper->tex;
+             for (int n = 0; n < p->plane_count; n++) {
++                int pw = tex[n]->params.w;
++                int ph = tex[n]->params.h;
++                // Some hardware decoders hand out buffers larger than the
++                // visible frame: Android aimagereader wraps the full
++                // AHardwareBuffer (e.g. 3840x2160 when the TV decoder
++                // downscales a 4K stream to a 1080p crop), and aligned
++                // buffers can be padded. The visible picture is the top-left
++                // image_params.w x image_params.h region of the texture.
++                // Treat the plane as that size so vo_gpu's pre-scale pass
++                // (which renders at plane size, see pass_scale_main) does not
++                // process the unused buffer area; render_pass_quad still
++                // divides texture coordinates by the real texture dimensions,
++                // so the top-left crop is sampled correctly.
++                if (p->plane_count == 1 && !p->image_params.rotate &&
++                    !p->image_params.vflip &&
++                    p->src_rect.x0 == 0 && p->src_rect.y0 == 0 &&
++                    p->src_rect.x1 == p->image_params.w &&
++                    p->src_rect.y1 == p->image_params.h &&
++                    p->image_params.w > 0 && p->image_params.h > 0 &&
++                    p->image_params.w <= pw && p->image_params.h <= ph &&
++                    (p->image_params.w < pw || p->image_params.h < ph))
++                {
++                    pw = p->image_params.w;
++                    ph = p->image_params.h;
++                }
+                 vimg->planes[n] = (struct texplane){
+-                    .w = tex[n]->params.w,
+-                    .h = tex[n]->params.h,
++                    .w = pw,
++                    .h = ph,
+                     .tex = tex[n],
+                     .flipped = p->image_params.vflip,
+                 };
