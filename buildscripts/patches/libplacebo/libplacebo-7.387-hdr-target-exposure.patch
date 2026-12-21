@@ -1,0 +1,56 @@
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2066,13 +2066,18 @@
+     }
+ 
+     pl_color_space_infer_map(&src, &dst);
+-    if (pl_color_space_equal(&src, &dst)) {
++    params = PL_DEF(params, &pl_color_map_default_params);
++    // HDR target exposure boost (tone-mapping-exposure > 1 on an HDR target):
++    // needs the tone mapper even when src == dst (plain HDR10 passthrough), so
++    // do not take the identity fast path in that case.
++    const bool hdr_boost = pl_color_transfer_is_hdr(dst.transfer) &&
++                           !params->inverse_tone_mapping &&
++                           params->tone_constants.exposure > 1.0f + 1e-4f;
++    if (!hdr_boost && pl_color_space_equal(&src, &dst)) {
+         if (args->prelinearized)
+             pl_shader_delinearize(sh, &dst);
+         return;
+     }
+-
+-    params = PL_DEF(params, &pl_color_map_default_params);
+     GLSL("// pl_shader_color_map \n"
+          "{                      \n");
+ 
+@@ -2194,6 +2199,31 @@
+             }
+         }
+     }
++
++    // Fixed HDR target exposure boost: scale linear light by E while keeping
++    // the display peak as the highlight ceiling by tone-mapping into peak/E
++    // and multiplying the result back by E. Midtones become E times brighter
++    // (HDR output on phones then matches the SDR / iOS EDR look instead of
++    // looking dim), highlight roll-off stays smooth (no hard clip / glare) and
++    // channel ratios are preserved (warm colour balance is not washed out,
++    // unlike raising gamma in PQ code space).
++    if (hdr_boost) {
++        const float E = params->tone_constants.exposure;
++        const float p_pq = tone.output_max;
++        const float p_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p_pq);
++        const float t_nits = p_nits / E;
++        const float t_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, t_nits);
++        if (t_pq > tone.output_min + 1e-4f) {
++            dt_exposure = E;
++            tone.output_max = t_pq;
++            tone.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++                pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, out_min_phys) / E);
++            if (obj && fabsf(dt_exposure - obj->tone.exposure) > 1e-3f) {
++                PL_DEBUG(sh, "HDR target exposure: %.2fx (display %.0f nits, "
++                         "tone-map target %.1f nits)", E, p_nits, t_nits);
++            }
++        }
++    }
+ 
+     const int *lut3d_size_def = pl_color_map_default_params.lut3d_size;
+     // Tone mapping and the gamut-mapping source extent share this space

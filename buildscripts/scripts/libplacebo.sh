@@ -62,6 +62,12 @@ if [ ! -f .android_ready ]; then
 	# byte-for-byte unaffected.
 	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-dovi-fast-path.patch
 
+	# Fixed HDR target exposure boost (--tone-mapping-exposure E on an HDR
+	# target): scale linear light by E and roll highlights back into the
+	# display peak by tone-mapping into peak/E. Keeps colour ratios (warm
+	# balance) and soft highlight roll-off, unlike a PQ-domain gamma lift.
+	patch -p1 < ../../patches/libplacebo/libplacebo-7.387-hdr-target-exposure.patch
+
 	touch .android_ready
 fi
 
