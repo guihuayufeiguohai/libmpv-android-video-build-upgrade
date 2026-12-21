@@ -156,7 +156,7 @@
 +static void pass_linearize_pq_lut(struct gl_shader_cache *sc, struct ra_tex *lut)
 +{
 +    gl_sc_uniform_texture(sc, "dovi_pq_lut", lut);
-+    GLSL("// linearize (PQ LUT)\n");
++    gl_sc_add(sc, "// linearize (PQ LUT)\n");
 +    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
 +    GLSLF("{\n"
 +          "    float lr = LUT_POS(color.r, %d.0);\n"
@@ -172,7 +172,7 @@
 +                                       struct ra_tex *lut)
 +{
 +    gl_sc_uniform_texture(sc, "dovi_gamma_lut", lut);
-+    GLSL("// delinearize (gamma2.2 LUT)\n");
++    gl_sc_add(sc, "// delinearize (gamma2.2 LUT)\n");
 +    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
 +    GLSLF("{\n"
 +          "    float lr = LUT_POS(color.r, %d.0);\n"

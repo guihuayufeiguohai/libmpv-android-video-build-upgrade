@@ -49,7 +49,7 @@
  struct priv {
      struct GL gl;
      EGLDisplay egl_display;
-@@ -74,8 +87,46 @@
+@@ -74,8 +87,53 @@
      eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
      ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
  
@@ -70,9 +70,16 @@
 +    if (hdr) {
 +        // Also tag the window buffers as BT.2020 PQ (API 28+); the EGL
 +        // surface attribute below is what actually tags swapped buffers.
++        void *libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
++        if (!libandroid)
++            libandroid = dlopen("libandroid.so", RTLD_NOW);
 +        int32_t (*set_dataspace)(ANativeWindow *, int32_t) =
 +            (int32_t (*)(ANativeWindow *, int32_t))
-+            dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
++            (libandroid ? dlsym(libandroid, "ANativeWindow_setBuffersDataSpace")
++                        : NULL);
++        if (!set_dataspace)
++            set_dataspace = (int32_t (*)(ANativeWindow *, int32_t))
++                dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
 +        if (set_dataspace)
 +            set_dataspace(native_window, MP_ADATASPACE_BT2020_PQ);
 +        MP_VERBOSE(ctx, "Android HDR output: BT2020_PQ EGL surface "
