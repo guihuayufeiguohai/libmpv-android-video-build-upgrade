@@ -1,0 +1,89 @@
+--- a/video/out/hwdec/hwdec_aimagereader.c
++++ b/video/out/hwdec/hwdec_aimagereader.c
+@@ -46,6 +46,8 @@
+     // (GL_EXT_YUV_target) and we can keep frames in the YUV domain.
+     // Otherwise we keep the legacy RGB0 OES path.
+     bool y2y;
++    // vo=gpu also accepts 8-bit SDR frames through Y2Y (8-bit zero-copy path).
++    bool y2y_8bit;
+ 
+     media_status_t (*AImageReader_newWithUsage)(
+         int32_t, int32_t, int32_t, uint64_t, int32_t, AImageReader **);
+@@ -172,6 +174,10 @@
+     p->y2y = vo_supports_y2y &&
+              gl_check_extension(gl->extensions, "GL_EXT_YUV_target") &&
+              gl_check_extension(gl->extensions, es3_exts[0]);
++    // Legacy vo_gpu also routes 8-bit SDR frames through Y2Y (tested with
++    // 8-bit SDR clips and needed when a P5 decoder only exposes 8-bit
++    // surfaces). vo=gpu-next keeps RGB0 OES for non-DV content.
++    p->y2y_8bit = p->y2y && vo_name && !strcmp(vo_name, "gpu");
+     MP_VERBOSE(hw, "GL_EXT_YUV_target %s; using %s external sampling (vo=%s)\n",
+                gl_check_extension(gl->extensions, "GL_EXT_YUV_target")
+                    ? "available" : "unavailable",
+@@ -289,22 +295,27 @@
+ 
+     mapper->dst_params = mapper->src_params;
+     mapper->dst_params.hw_subfmt = 0;
+-    // Y2Y is only used for Dolby Vision streams (which carry DOVI metadata):
+-    // libplacebo needs the YUV domain to apply the DV reshaping. Non-DV
++    // Y2Y is used for Dolby Vision streams (which carry DOVI metadata):
++    // libplacebo needs the YUV domain to apply the DV reshaping. On vo_gpu
++    // it is also used for 8-bit SDR frames (8-bit zero-copy path). Other
+     // streams keep the legacy RGB0 OES path untouched.
+-    bool use_y2y = o->y2y && mapper->src_params.repr.dovi;
++    bool is_dv = mapper->src_params.repr.dovi != NULL;
++    bool use_y2y_8bit = o->y2y_8bit && !is_dv &&
++                        !pl_color_transfer_is_hdr(mapper->src_params.color.transfer);
++    bool use_y2y = o->y2y && (is_dv || use_y2y_8bit);
+     if (use_y2y) {
+         // Keep the frame in the YUV domain: the external OES texture is
+-        // sampled with __samplerExternal2DY2YEXT, which returns raw 10-bit
+-        // (y, u, v) values. libplacebo then decodes YUV and applies the Dolby
+-        // Vision reshaping; the old RGB0 dst format forced repr.sys = RGB and
+-        // skipped it.
++        // sampled with __samplerExternal2DY2YEXT, which returns raw (y, u, v)
++        // values. libplacebo then decodes YUV and applies the Dolby Vision
++        // reshaping; the old RGB0 dst format forced repr.sys = RGB and
++        // skipped it. DV content is 10-bit; the 8-bit SDR path is 8-bit.
+         mapper->dst_params.imgfmt = IMGFMT_ANDROID_Y2Y;
+-        // The sampler returns 10-bit values normalized to 0..1 with no
+-        // padding bits, so do not inherit P010's bit shift from the decoder.
++        int depth = is_dv ? 10 : 8;
++        // The sampler returns values normalized to 0..1 with no padding bits,
++        // so do not inherit P010's bit shift from the decoder.
+         mapper->dst_params.repr.bits = (struct pl_bit_encoding) {
+-            .sample_depth = 10,
+-            .color_depth  = 10,
++            .sample_depth = depth,
++            .color_depth  = depth,
+             .bit_shift    = 0,
+         };
+     } else {
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -907,11 +907,22 @@
+                 padding = i + 1;
+         }
+ 
+-        int msb_valid_bits =
+-            p->ra_format.component_bits + MPMIN(p->ra_format.component_pad, 0);
++        int fmt_bits = p->ra_format.component_bits;
++        // Android Y2Y: the external sampler returns normalized YUV values at
++        // the actual bit depth (8 or 10); use that depth for the YUV level
++        // scaling instead of the fixed 10-bit ra_format description.
++        if (p->image_params.imgfmt == IMGFMT_ANDROID_Y2Y &&
++            p->image_params.repr.bits.sample_depth > 0 &&
++            p->image_params.repr.bits.sample_depth ==
++                p->image_params.repr.bits.color_depth &&
++            !p->image_params.repr.bits.bit_shift)
++        {
++            fmt_bits = p->image_params.repr.bits.color_depth;
++        }
++        int msb_valid_bits = fmt_bits + MPMIN(p->ra_format.component_pad, 0);
+         int csp = type == PLANE_ALPHA ? PL_COLOR_SYSTEM_RGB : p->image_params.repr.sys;
+         float tex_mul =
+-            1.0 / mp_get_csp_mul(csp, msb_valid_bits, p->ra_format.component_bits);
++            1.0 / mp_get_csp_mul(csp, msb_valid_bits, fmt_bits);
+         if (p->ra_format.component_type == RA_CTYPE_FLOAT)
+             tex_mul = 1.0;
+ 

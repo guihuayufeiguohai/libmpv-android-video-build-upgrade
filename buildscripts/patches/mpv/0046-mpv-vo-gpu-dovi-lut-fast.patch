@@ -1,0 +1,222 @@
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -149,6 +149,8 @@
+     // Experimental Dolby Vision fast path (see pl_color_map_params).
+     bool dovi_fast_path;
+     int dovi_fast_gamut;
++    // vo_gpu P5 shader fast path: replace PQ EOTF / gamma2.2 pow() with 1D LUTs.
++    bool dovi_lut_fast;
+     bool correct_downscaling;
+     bool linear_downscaling;
+     bool linear_upscaling;
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -172,6 +172,11 @@
+     uint64_t dovi_lut_hash;
+     bool dovi_mmr_warned;
+ 
++    // Static 1D LUTs for the vo_gpu P5 fast shader path (--dovi-lut-fast):
++    // PQ EOTF and gamma2.2 encode without per-channel pow().
++    struct ra_tex *dovi_pq_lut_tex;
++    struct ra_tex *dovi_gamma_lut_tex;
++
+     struct mp_image_params real_image_params;   // configured format
+     struct mp_image_params image_params;        // texture format (mind hwdec case)
+     struct mp_image_params target_params;       // target format
+@@ -483,6 +488,7 @@
+         {"dovi-fast-path", OPT_BOOL(dovi_fast_path)},
+         {"dovi-fast-gamut", OPT_CHOICE(dovi_fast_gamut,
+             {"off", 0}, {"soft", 1}, {"lut", 2})},
++        {"dovi-lut-fast", OPT_BOOL(dovi_lut_fast)},
+         {"gamut-mapping-mode", OPT_CHOICE(tone_map.gamut_mode,
+             {"auto",        GAMUT_AUTO},
+             {"clip",        GAMUT_CLIP},
+@@ -672,6 +678,8 @@
+     ra_tex_free(p->ra, &p->dither_texture);
+     ra_tex_free(p->ra, &p->dovi_lut_tex);
+     p->dovi_lut_hash = 0;
++    ra_tex_free(p->ra, &p->dovi_pq_lut_tex);
++    ra_tex_free(p->ra, &p->dovi_gamma_lut_tex);
+ 
+     for (int n = 0; n < 4; n++) {
+         ra_tex_free(p->ra, &p->merge_tex[n]);
+@@ -2716,6 +2724,66 @@
+     p->dovi_lut_hash = hash;
+ }
+ 
++// Create a static 1D LUT for the P5 fast shader path. pq_eotf=true stores the
++// ST.2084 EOTF (normalized to 1.0 = 10000 nits); otherwise gamma2.2 encode.
++static struct ra_tex *create_dovi_static_lut(struct gl_video *p, int size,
++                                             bool pq_eotf)
++{
++    const struct ra_format *fmt = ra_find_unorm_format(p->ra, 2, 4);
++    if (!fmt)
++        return NULL;
++
++    const double PQ_M1 = 2610.0 / 4096.0 * 0.25;
++    const double PQ_M2 = 2523.0 / 4096.0 * 128.0;
++    const double PQ_C1 = 3424.0 / 4096.0;
++    const double PQ_C2 = 2413.0 / 4096.0 * 32.0;
++    const double PQ_C3 = 2392.0 / 4096.0 * 32.0;
++
++    uint16_t *data = talloc_array(NULL, uint16_t, size * 4);
++    if (!data)
++        return NULL;
++    for (int i = 0; i < size; i++) {
++        double x = (i + 0.5) / size;
++        double y;
++        if (pq_eotf) {
++            double xp = pow(x, 1.0 / PQ_M2);
++            xp = fmax(xp - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * xp);
++            y = pow(xp, 1.0 / PQ_M1);
++        } else {
++            y = pow(x, 1.0 / 2.2);
++        }
++        y = MPCLAMP(y, 0.0, 1.0);
++        uint16_t v = (uint16_t)lround(y * 65535.0);
++        for (int c = 0; c < 4; c++)
++            data[i * 4 + c] = v;
++    }
++
++    struct ra_tex_params params = {
++        .dimensions = 2,
++        .w = size,
++        .h = 1,
++        .d = 1,
++        .format = fmt,
++        .render_src = true,
++        .host_mutable = true,
++        .src_linear = true,
++        .src_repeat = false,
++    };
++    struct ra_tex *tex = ra_tex_create(p->ra, &params);
++    if (tex) {
++        struct ra_tex_upload_params up = {
++            .tex = tex,
++            .src = data,
++            .stride = size * 4 * sizeof(uint16_t),
++            .invalidate = false,
++        };
++        if (!p->ra->fns->tex_upload(p->ra, &up))
++            ra_tex_free(p->ra, &tex);
++    }
++    talloc_free(data);
++    return tex;
++}
++
+ // yuv conversion, and any other conversions before main up/down-scaling
+ static void pass_convert_yuv(struct gl_video *p)
+ {
+@@ -3142,8 +3210,17 @@
+ 
+     // Adapt from src to dst as necessary
+     bool dovi_ipt = p->image_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
++    struct ra_tex *pq_lut = NULL, *gamma_lut = NULL;
++    if (dovi_ipt && p->opts.dovi_lut_fast && !osd) {
++        if (!p->dovi_pq_lut_tex)
++            p->dovi_pq_lut_tex = create_dovi_static_lut(p, DOVI_PQ_LUT_SIZE, true);
++        if (!p->dovi_gamma_lut_tex)
++            p->dovi_gamma_lut_tex = create_dovi_static_lut(p, DOVI_GAMMA_LUT_SIZE, false);
++        pq_lut = p->dovi_pq_lut_tex;
++        gamma_lut = p->dovi_gamma_lut_tex;
++    }
+     pass_color_map(p->sc, p->use_linear && !osd, &src, &dst, src_light, dst_light,
+-                   &tone_map, dovi_ipt);
++                   &tone_map, dovi_ipt, pq_lut, gamma_lut);
+ 
+     if (!osd) {
+         struct mp_csp_params cparams = MP_CSP_PARAMS_DEFAULTS;
+--- a/video/out/gpu/video_shaders.h
++++ b/video/out/gpu/video_shaders.h
+@@ -47,10 +47,15 @@
+ void pass_linearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
+ void pass_delinearize(struct gl_shader_cache *sc, enum pl_color_transfer trc);
+ 
++// Sizes of the static 1D LUTs used by the vo_gpu Dolby Vision fast shader.
++#define DOVI_PQ_LUT_SIZE 1024
++#define DOVI_GAMMA_LUT_SIZE 4096
++
+ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+                     const struct pl_color_space *src, const struct pl_color_space *dst,
+                     enum mp_csp_light src_light, enum mp_csp_light dst_light,
+-                    const struct gl_tone_map_opts *opts, bool dovi_ipt);
++                    const struct gl_tone_map_opts *opts, bool dovi_ipt,
++                    struct ra_tex *dovi_pq_lut, struct ra_tex *dovi_gamma_lut);
+ void pass_dovi_reshape(struct gl_shader_cache *sc, struct ra_tex *lut);
+ 
+ void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
+--- a/video/out/gpu/video_shaders.c
++++ b/video/out/gpu/video_shaders.c
+@@ -872,10 +872,44 @@
+               "}\n");
+ }
+ 
++// 1D LUT replacements for the expensive per-channel pow() chain on the
++// Dolby Vision P5 path (PQ EOTF: 2 pow/channel, gamma2.2 encode: 1 pow/channel).
++static void pass_linearize_pq_lut(struct gl_shader_cache *sc, struct ra_tex *lut)
++{
++    gl_sc_uniform_texture(sc, "dovi_pq_lut", lut);
++    GLSL("// linearize (PQ LUT)\n");
++    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
++    GLSLF("{\n"
++          "    float lr = LUT_POS(color.r, %d.0);\n"
++          "    float lg = LUT_POS(color.g, %d.0);\n"
++          "    float lb = LUT_POS(color.b, %d.0);\n"
++          "    color.rgb = vec3(texture(dovi_pq_lut, vec2(lr, 0.5)).r,\n"
++          "                     texture(dovi_pq_lut, vec2(lg, 0.5)).r,\n"
++          "                     texture(dovi_pq_lut, vec2(lb, 0.5)).r);\n"
++          "}\n", DOVI_PQ_LUT_SIZE, DOVI_PQ_LUT_SIZE, DOVI_PQ_LUT_SIZE);
++}
++
++static void pass_delinearize_gamma_lut(struct gl_shader_cache *sc,
++                                       struct ra_tex *lut)
++{
++    gl_sc_uniform_texture(sc, "dovi_gamma_lut", lut);
++    GLSL("// delinearize (gamma2.2 LUT)\n");
++    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
++    GLSLF("{\n"
++          "    float lr = LUT_POS(color.r, %d.0);\n"
++          "    float lg = LUT_POS(color.g, %d.0);\n"
++          "    float lb = LUT_POS(color.b, %d.0);\n"
++          "    color.rgb = vec3(texture(dovi_gamma_lut, vec2(lr, 0.5)).r,\n"
++          "                     texture(dovi_gamma_lut, vec2(lg, 0.5)).r,\n"
++          "                     texture(dovi_gamma_lut, vec2(lb, 0.5)).r);\n"
++          "}\n", DOVI_GAMMA_LUT_SIZE, DOVI_GAMMA_LUT_SIZE, DOVI_GAMMA_LUT_SIZE);
++}
++
+ void pass_color_map(struct gl_shader_cache *sc, bool is_linear,
+                     const struct pl_color_space *src, const struct pl_color_space *dst,
+                     enum mp_csp_light src_light, enum mp_csp_light dst_light,
+-                    const struct gl_tone_map_opts *opts, bool dovi_ipt)
++                    const struct gl_tone_map_opts *opts, bool dovi_ipt,
++                    struct ra_tex *dovi_pq_lut, struct ra_tex *dovi_gamma_lut)
+ {
+     GLSLF("// color mapping\n");
+ 
+@@ -900,7 +934,10 @@
+ 
+     if (need_linear && !is_linear) {
+         // We also pull it up so that 1.0 is the reference white
+-        pass_linearize(sc, src->transfer);
++        if (dovi_ipt && dovi_pq_lut && src->transfer == PL_COLOR_TRC_PQ)
++            pass_linearize_pq_lut(sc, dovi_pq_lut);
++        else
++            pass_linearize(sc, src->transfer);
+         is_linear = true;
+     }
+ 
+@@ -973,8 +1010,12 @@
+             GLSL(color.rgb = vec3(1.0) - color.rgb;) // invert
+     }
+ 
+-    if (is_linear)
+-        pass_delinearize(sc, dst->transfer);
++    if (is_linear) {
++        if (dovi_ipt && dovi_gamma_lut && dst->transfer == PL_COLOR_TRC_GAMMA22)
++            pass_delinearize_gamma_lut(sc, dovi_gamma_lut);
++        else
++            pass_delinearize(sc, dst->transfer);
++    }
+ }
+ 
+ // Wide usage friendly PRNG, shamelessly stolen from a GLSL tricks forum post.

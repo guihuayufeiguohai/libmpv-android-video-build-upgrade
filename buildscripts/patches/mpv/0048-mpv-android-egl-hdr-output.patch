@@ -1,0 +1,99 @@
+--- a/video/out/gpu/context.h
++++ b/video/out/gpu/context.h
+@@ -15,6 +15,8 @@
+     bool composition;    // enable swapchain composition
+     struct m_obj_settings *context_list; // list of `ra_ctx_fns.name` to probe
+     struct m_obj_settings *context_type_list;  // list of `ra_ctx_fns.type` to probe
++    // Android EGL surface colorspace: 0 = auto (SDR), 1 = BT.2020 PQ (HDR).
++    int android_colorspace;
+ };
+ 
+ extern const struct m_sub_options ra_ctx_conf;
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -216,6 +216,8 @@
+             OPT_SETTINGSLIST(context_type_list, &ra_ctx_type_obj_list)},
+         {"gpu-debug", OPT_BOOL(debug)},
+         {"gpu-sw", OPT_BOOL(allow_sw)},
++        {"android-colorspace", OPT_CHOICE(android_colorspace,
++            {"auto", 0}, {"bt2020-pq", 1})},
+         {0}
+     },
+     .size = sizeof(struct ra_ctx_opts),
+--- a/video/out/opengl/context_android.c
++++ b/video/out/opengl/context_android.c
+@@ -15,6 +15,8 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <dlfcn.h>
++#include <string.h>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ 
+@@ -23,6 +25,17 @@
+ #include "common/common.h"
+ #include "context.h"
+ 
++#ifndef EGL_GL_COLORSPACE_KHR
++#define EGL_GL_COLORSPACE_KHR 0x309D
++#endif
++#ifndef EGL_GL_COLORSPACE_BT2020_PQ_EXT
++#define EGL_GL_COLORSPACE_BT2020_PQ_EXT 0x3340
++#endif
++
++// HAL_DATASPACE_BT2020_PQ from <android/data_space.h> (API 28):
++// STANDARD_BT2020 | TRANSFER_ST2084 (PQ) | RANGE_FULL.
++#define MP_ADATASPACE_BT2020_PQ 163971072
++
+ struct priv {
+     struct GL gl;
+     EGLDisplay egl_display;
+@@ -74,8 +87,46 @@
+     eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+     ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
+ 
++    // Optional HDR output: create the EGL window surface with the BT.2020 PQ
++    // colorspace (EGL_EXT_gl_colorspace_bt2020_pq) so SurfaceFlinger treats
++    // the swapped buffers as HDR10 and switches the display to HDR mode.
++    // Combined with --egl-output-format=rgb10_a2 this gives a 10-bit
++    // RGBA1010102 surface; target-trc=pq/target-prim=bt2020 makes vo_gpu and
++    // vo_gpu-next render PQ/BT.2020 directly into it.
++    bool want_hdr = ctx->opts.android_colorspace == 1;
++    const char *egl_exts = eglQueryString(p->egl_display, EGL_EXTENSIONS);
++    bool has_pq = egl_exts && strstr(egl_exts, "EGL_EXT_gl_colorspace_bt2020_pq");
++    bool hdr = want_hdr && has_pq;
++    if (want_hdr && !has_pq)
++        MP_WARN(ctx, "EGL_EXT_gl_colorspace_bt2020_pq not available; "
++                "creating an SDR surface.\n");
++
++    if (hdr) {
++        // Also tag the window buffers as BT.2020 PQ (API 28+); the EGL
++        // surface attribute below is what actually tags swapped buffers.
++        int32_t (*set_dataspace)(ANativeWindow *, int32_t) =
++            (int32_t (*)(ANativeWindow *, int32_t))
++            dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
++        if (set_dataspace)
++            set_dataspace(native_window, MP_ADATASPACE_BT2020_PQ);
++        MP_VERBOSE(ctx, "Android HDR output: BT2020_PQ EGL surface "
++                   "(visual id %d, setBuffersDataSpace=%s).\n",
++                   (int)format, set_dataspace ? "yes" : "no");
++    }
++
++    EGLint surf_attribs[] = {
++        EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT,
++        EGL_NONE
++    };
+     p->egl_surface = eglCreateWindowSurface(p->egl_display, config,
+-                                    (EGLNativeWindowType)native_window, NULL);
++                                    (EGLNativeWindowType)native_window,
++                                    hdr ? surf_attribs : NULL);
++    if (p->egl_surface == EGL_NO_SURFACE && hdr) {
++        MP_WARN(ctx, "Failed to create BT2020_PQ EGL surface (err 0x%x); "
++                "falling back to SDR surface.\n", eglGetError());
++        p->egl_surface = eglCreateWindowSurface(p->egl_display, config,
++                                        (EGLNativeWindowType)native_window, NULL);
++    }
+ 
+     if (p->egl_surface == EGL_NO_SURFACE) {
+         MP_FATAL(ctx, "Could not create EGL surface!\n");
