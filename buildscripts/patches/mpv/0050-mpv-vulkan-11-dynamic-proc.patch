@@ -1,0 +1,81 @@
+--- a/video/out/vulkan/context.c
++++ b/video/out/vulkan/context.c
+@@ -87,7 +87,19 @@
+         prop2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+         prop2.pNext = &id_prop;
+ 
+-        vkGetPhysicalDeviceProperties2(devices[i], &prop2);
++        // vkGetPhysicalDeviceProperties2 is Vulkan 1.1; the Android 7.x
++        // (API 24/25) loader only exports Vulkan 1.0 symbols, so resolve it
++        // dynamically and fall back to the core 1.0 query if unavailable.
++        PFN_vkGetPhysicalDeviceProperties2 get_props2 =
++            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(
++                inst->instance, "vkGetPhysicalDeviceProperties2");
++        if (!get_props2)
++            get_props2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(
++                inst->instance, "vkGetPhysicalDeviceProperties2KHR");
++        if (get_props2)
++            get_props2(devices[i], &prop2);
++        else
++            vkGetPhysicalDeviceProperties(devices[i], &prop2.properties);
+ 
+         const VkPhysicalDeviceProperties *prop = &prop2.properties;
+ 
+--- a/video/out/hwdec/hwdec_vulkan.c	2026-12-22 12:14:43.182790500 +0800
++++ b/video/out/hwdec/hwdec_vulkan.c	2026-12-22 12:14:43.523948600 +0800
+@@ -78,7 +78,18 @@
+     uint32_t num_qf = 0;
+     VkQueueFamilyProperties2 *qf = NULL;
+     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, NULL);
++    // Vulkan 1.1 function: resolve at runtime (Android 7.x loader is 1.0).
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_qf2 =
++        (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vkGetInstanceProcAddr(
++            vk->vkinst->instance, "vkGetPhysicalDeviceQueueFamilyProperties2");
++    if (!get_qf2)
++        get_qf2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vkGetInstanceProcAddr(
++            vk->vkinst->instance, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
++    if (!get_qf2) {
++        MP_MSG(hw, level, "Vulkan 1.1+ is required for the vulkan hwdec.\n");
++        return -1;
++    }
++    get_qf2(vk->vulkan->phys_device, &num_qf, NULL);
+     if (!num_qf)
+         goto error;
+ 
+@@ -94,7 +105,7 @@
+         };
+     }
+ 
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, qf);
++    get_qf2(vk->vulkan->phys_device, &num_qf, qf);
+ 
+     hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+     if (!hw_device_ctx)
+--- a/video/out/vulkan/context_display.c	2026-12-22 12:14:43.251130100 +0800
++++ b/video/out/vulkan/context_display.c	2026-12-22 12:14:43.524948000 +0800
+@@ -409,10 +409,20 @@
+             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR,
+             .pNext = &pci_props,
+         };
+-        vkGetPhysicalDeviceProperties2(device, &props);
+-
+-        if (!drm_setup(ctx, display_idx, &pci_props))
+-            MP_WARN(ctx, "Failed to set up DRM.\n");
++        // Vulkan 1.1 function: resolve at runtime (Android 7.x loader is 1.0).
++        PFN_vkGetPhysicalDeviceProperties2 get_props2 =
++            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(
++                vk->vkinst->instance, "vkGetPhysicalDeviceProperties2");
++        if (!get_props2)
++            get_props2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(
++                vk->vkinst->instance, "vkGetPhysicalDeviceProperties2KHR");
++        if (get_props2) {
++            get_props2(device, &props);
++            if (!drm_setup(ctx, display_idx, &pci_props))
++                MP_WARN(ctx, "Failed to set up DRM.\n");
++        } else {
++            MP_WARN(ctx, "Vulkan 1.1+ is required for DRM display setup.\n");
++        }
+ #endif
+ 
+     struct mode_selector selector = {
