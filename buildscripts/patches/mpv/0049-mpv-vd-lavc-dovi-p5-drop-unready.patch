@@ -1,0 +1,114 @@
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -219,6 +219,10 @@
+     bool force_eof;
+     int wait_for_keyframe; // max number of frames to wait for keyframe after reset
+ 
++    // Dolby Vision Profile 5 frames dropped because the decoder had not yet
++    // attached the RPU/DOVI metadata (see decode_frame).
++    int dovi_drop_frames;
++
+     bool intra_only;
+     int framedrop_flags;
+     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+@@ -906,6 +910,7 @@
+ static void reset_avctx(struct mp_filter *vd)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
++    ctx->dovi_drop_frames = 0;
+ 
+     if (ctx->avctx && avcodec_is_open(ctx->avctx))
+         avcodec_flush_buffers(ctx->avctx);
+@@ -1313,33 +1318,69 @@
+     if (ctx->num_requeue_packets)
+         send_queued_packet(vd);
+ 
+-    int ret = avcodec_receive_frame(avctx, ctx->pic);
+-    if (ret < 0) {
+-        if (ret == AVERROR_EOF) {
+-            // If flushing was initialized earlier and has ended now, make it
+-            // start over in case we get new packets at some point in the future.
+-            // This must take the delay queue into account, so avctx returns EOF
+-            // until the delay queue has been drained.
+-            if (!ctx->num_delay_queue)
+-                reset_avctx(vd);
+-        } else if (ret == AVERROR(EAGAIN)) {
+-            // just retry after caller writes a packet
+-        } else {
+-            handle_err(vd);
++    int ret;
++    struct mp_image *mpi = NULL;
++    while (1) {
++        ret = avcodec_receive_frame(avctx, ctx->pic);
++        if (ret < 0) {
++            if (ret == AVERROR_EOF) {
++                // If flushing was initialized earlier and has ended now, make it
++                // start over in case we get new packets at some point in the future.
++                // This must take the delay queue into account, so avctx returns EOF
++                // until the delay queue has been drained.
++                if (!ctx->num_delay_queue)
++                    reset_avctx(vd);
++            } else if (ret == AVERROR(EAGAIN)) {
++                // just retry after caller writes a packet
++            } else {
++                handle_err(vd);
++            }
++            return ret;
+         }
+-        return ret;
+-    }
+ 
+-    mp_codec_info_from_av(avctx, ctx->codec);
++        mp_codec_info_from_av(avctx, ctx->codec);
+ 
+-    // If something was decoded successfully, it must return a frame with valid
+-    // data.
+-    mp_assert(ctx->pic->buf[0]);
++        // If something was decoded successfully, it must return a frame with valid
++        // data.
++        mp_assert(ctx->pic->buf[0]);
++
++        mpi = mp_image_from_av_frame(ctx->pic);
++        if (!mpi) {
++            av_frame_unref(ctx->pic);
++            return ret;
++        }
+ 
+-    struct mp_image *mpi = mp_image_from_av_frame(ctx->pic);
+-    if (!mpi) {
+-        av_frame_unref(ctx->pic);
+-        return ret;
++        // Dolby Vision Profile 5 (IPT-PQ-C2, no HDR10-compatible base layer)
++        // can only be rendered correctly with the per-frame RPU metadata: the
++        // DOVI side data is what marks the colour system as DOLBYVISION
++        // (libplacebo/vo_gpu then apply the IPT-PQ-C2 reshaping). Hardware
++        // decoders (mediacodec) can output the first frames before the RPU
++        // reaches the frame; those frames carry no DOVI side data and fall
++        // back to plain PQ YCbCr. Giving such a frame to the VO configured the
++        // VO for bt.2020-ncl, rendered wrong colours, and then forced a VO
++        // reconfig (new shaders) + decoder restart once the metadata showed
++        // up (seen on an Amlogic TV: wrong colours for the first ~2s and the
++        // position jumping back to the start). Drop the unready frames so the
++        // very first frame the VO sees is already the correct DOLBYVISION one.
++        if (ctx->codec && ctx->codec->dv_profile == 5 &&
++            mpi->params.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION &&
++            ctx->dovi_drop_frames < 600) {
++            if (ctx->dovi_drop_frames == 0)
++                MP_WARN(vd, "Dolby Vision P5 frame without RPU metadata yet, "
++                        "dropping until the decoder provides it.\n");
++            ctx->dovi_drop_frames++;
++            talloc_free(mpi);
++            mpi = NULL;
++            av_frame_unref(ctx->pic);
++            continue;
++        }
++        if (ctx->dovi_drop_frames > 0 &&
++            mpi->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
++            MP_VERBOSE(vd, "Dolby Vision P5 metadata ready after %d dropped "
++                       "frame(s).\n", ctx->dovi_drop_frames);
++            ctx->dovi_drop_frames = 0;
++        }
++        break;
+     }
+ 
+     if (mpi->imgfmt == IMGFMT_CUDA && !mpi->planes[0]) {
