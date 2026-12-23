@@ -1,0 +1,194 @@
+diff -ruN a/filters/user_filters.c b/filters/user_filters.c
+--- a/filters/user_filters.c	2026-12-23 16:28:18.783074600 +0800
++++ b/filters/user_filters.c	2026-12-23 16:28:25.161661500 +0800
+@@ -83,6 +83,7 @@
+ 
+ const struct mp_user_filter_entry *vf_list[] = {
+     &vf_format,
++    &vf_fpscap,
+     &vf_lavfi,
+     &vf_lavfi_bridge,
+     &vf_sub,
+diff -ruN a/filters/user_filters.h b/filters/user_filters.h
+--- a/filters/user_filters.h	2026-12-23 16:28:18.947899400 +0800
++++ b/filters/user_filters.h	2026-12-23 16:28:25.162663200 +0800
+@@ -33,6 +33,7 @@
+ extern const struct mp_user_filter_entry vf_sub;
+ extern const struct mp_user_filter_entry vf_vapoursynth;
+ extern const struct mp_user_filter_entry vf_format;
++extern const struct mp_user_filter_entry vf_fpscap;
+ extern const struct mp_user_filter_entry vf_vdpaupp;
+ extern const struct mp_user_filter_entry vf_vavpp;
+ extern const struct mp_user_filter_entry vf_d3d11vpp;
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-12-23 16:28:18.612848900 +0800
++++ b/meson.build	2026-12-23 16:28:25.162663200 +0800
+@@ -224,6 +224,7 @@
+     'video/decode/vd_lavc.c',
+     'video/filter/refqueue.c',
+     'video/filter/vf_format.c',
++    'video/filter/vf_fpscap.c',
+     'video/filter/vf_sub.c',
+     'video/fmt-conversion.c',
+     'video/hwdec.c',
+diff -ruN a/video/filter/vf_fpscap.c b/video/filter/vf_fpscap.c
+--- a/video/filter/vf_fpscap.c	1970-01-01 08:00:00.000000000 +0800
++++ b/video/filter/vf_fpscap.c	2026-12-23 16:28:19.018418600 +0800
+@@ -0,0 +1,157 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Frame-rate cap without touching pixel data. Drops decoded frames so the
++// output follows a constant target fps grid (e.g. 59.94 -> 24). Because the
++// filter only passes mp_image references through, hardware frames
++// (IMGFMT_MEDIACODEC / IMGFMT_ANDROID_Y2Y) stay zero-copy.
++
++#include <math.h>
++
++#include "common/common.h"
++#include "filters/filter.h"
++#include "filters/filter_internal.h"
++#include "filters/user_filters.h"
++#include "options/m_option.h"
++#include "video/mp_image.h"
++
++#define OPT_BASE_STRUCT struct f_opts
++
++struct f_opts {
++    double fps;
++};
++
++static const struct m_option f_opts_list[] = {
++    {"fps", OPT_DOUBLE(fps), M_RANGE(1, 1000)},
++    {0}
++};
++
++static const struct f_opts f_opts_def = {
++    .fps = 24,
++};
++
++struct priv {
++    struct f_opts *opts;
++    bool has_start;
++    double start_pts;
++    double prev_pts;
++    int64_t next_index;
++};
++
++static void f_reset(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    p->has_start = false;
++    p->start_pts = 0;
++    p->prev_pts = 0;
++    p->next_index = 0;
++}
++
++static void f_process(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++
++    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
++        return;
++
++    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    if (!frame.type)
++        return;
++
++    if (frame.type != MP_FRAME_VIDEO || p->opts->fps <= 0) {
++        mp_pin_in_write(f->ppins[1], frame);
++        return;
++    }
++
++    struct mp_image *mpi = frame.data;
++    double pts = mpi->pts;
++    if (pts == MP_NOPTS_VALUE) {
++        mp_pin_in_write(f->ppins[1], frame);
++        return;
++    }
++
++    bool keep = true;
++    if (!p->has_start) {
++        p->has_start = true;
++        p->start_pts = pts;
++        p->prev_pts = pts;
++        p->next_index = 1;
++    } else {
++        double delta = pts - p->prev_pts;
++        if (delta < -0.5 || delta > 1.0) {
++            // Seek / timestamp discontinuity: restart the grid here.
++            p->start_pts = pts;
++            p->prev_pts = pts;
++            p->next_index = 1;
++            keep = true;
++        } else {
++            double frame_dur = delta > 0 ? delta : 0;
++            double half = frame_dur * 0.5;
++            double target = p->start_pts + p->next_index / p->opts->fps;
++            keep = pts + half + 1e-6 >= target;
++            if (keep) {
++                while (p->start_pts +
++                           p->next_index / p->opts->fps <=
++                       pts + half + 1e-6)
++                    p->next_index++;
++            }
++            p->prev_pts = pts;
++        }
++    }
++
++    if (!keep) {
++        mp_frame_unref(&frame);
++        mp_pin_out_request_data(f->ppins[0]);
++        return;
++    }
++
++    mp_pin_in_write(f->ppins[1], frame);
++}
++
++static const struct mp_filter_info filter = {
++    .name = "fpscap",
++    .process = f_process,
++    .reset = f_reset,
++    .priv_size = sizeof(struct priv),
++};
++
++static struct mp_filter *f_create(struct mp_filter *parent, void *options)
++{
++    struct mp_filter *f = mp_filter_create(parent, &filter);
++    if (!f) {
++        talloc_free(options);
++        return NULL;
++    }
++
++    mp_filter_add_pin(f, MP_PIN_IN, "in");
++    mp_filter_add_pin(f, MP_PIN_OUT, "out");
++
++    struct priv *p = f->priv;
++    p->opts = talloc_steal(p, options);
++    return f;
++}
++
++const struct mp_user_filter_entry vf_fpscap = {
++    .desc = {
++        .description = "Cap output frame rate (drop frames, zero-copy)",
++        .name = "fpscap",
++        .priv_size = sizeof(OPT_BASE_STRUCT),
++        .priv_defaults = &f_opts_def,
++        .options = f_opts_list,
++    },
++    .create = f_create,
++};
