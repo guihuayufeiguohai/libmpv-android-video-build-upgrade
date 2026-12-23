@@ -92,6 +92,8 @@ cpuflags=
 	--enable-swscale \
 	--enable-swresample \
 	\
+	--enable-filter=fps \
+	\
 	--enable-decoder=flv \
 	--enable-decoder=h263 \
 	--enable-decoder=h263i \

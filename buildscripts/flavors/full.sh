@@ -93,6 +93,8 @@ cpuflags=
 	--enable-swscale \
 	--enable-swresample \
 	\
+	--enable-filter=fps \
+	\
 	\
 	\
 	--enable-filter=overlay \
